@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-glass-preset="frosted">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0C0E11" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F5F6F7" />
+    <title>Trace Companion</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script>
+      (function () {
+        try {
+          var root = document.documentElement;
+          var params = new URLSearchParams(window.location.search);
+          var nativeGlass = window.__traceGlass && window.__traceGlass.native;
+          var wantGlass =
+            Boolean(nativeGlass) ||
+            params.get("glass") === "1" ||
+            params.get("glass") === "true";
+          if (wantGlass) {
+            root.classList.add("glass-mode");
+            if (nativeGlass) {
+              root.classList.add("native-glass");
+            }
+          }
+          var preset =
+            (window.__traceGlass && window.__traceGlass.preset) ||
+            params.get("preset") ||
+            localStorage.getItem("traceCompanion.glassPreset") ||
+            "frosted";
+          if (preset === "clear" || preset === "frosted" || preset === "smoke") {
+            root.setAttribute("data-glass-preset", preset);
+          }
+          var theme =
+            (window.__traceGlass && window.__traceGlass.theme) ||
+            params.get("theme") ||
+            localStorage.getItem("traceCompanion.theme");
+          if (theme === "light" || theme === "dark") {
+            root.setAttribute("data-theme", theme);
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>
