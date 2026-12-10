@@ -38,7 +38,7 @@ function normalizePreset(raw?: string | null): GlassPreset {
   if (raw && VALID_PRESETS.has(raw as GlassPreset)) {
     return raw as GlassPreset;
   }
-  return "frosted";
+  return "clear";
 }
 
 export function isGlassModeRequested(): boolean {
@@ -113,9 +113,9 @@ export function postGlassAction(message: GlassBridgeMessage): boolean {
 }
 
 export function cycleGlassPreset(current: GlassPreset): GlassPreset {
-  if (current === "frosted") return "clear";
-  if (current === "clear") return "smoke";
-  return "frosted";
+  if (current === "clear") return "frosted";
+  if (current === "frosted") return "smoke";
+  return "clear";
 }
 
 export function formatGlassPresetLabel(preset: GlassPreset): string {

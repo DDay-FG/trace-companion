@@ -140,7 +140,7 @@ struct LaunchConfig: Equatable, Sendable {
           --blur <csv>             Additional comma-separated blur terms (?blur=...)
           --no-dock                Start without automatic WezTerm docking
           --pin                    Keep window pinned above normal windows
-          --preset <name>          Initial glass preset: clear, frosted, smoke (default: frosted)
+          --preset <name>          Initial glass preset: clear, frosted, smoke (default: clear)
           --theme <name>           Initial glass theme: dark, light (default: dark)
           --url <url>              Override the URL loaded in the WebView
           --smoke-test <seconds>   Launch, print state JSON to stdout, and quit after N seconds
@@ -154,7 +154,7 @@ struct LaunchConfig: Equatable, Sendable {
         var blurTerms: String?
         var startDocked = true
         var startPinned = false
-        var preset: GlassPreset = .frosted
+        var preset: GlassPreset = .clear
         var theme: GlassTheme = .dark
         var urlOverride: URL?
         var smokeTestSeconds: Double?

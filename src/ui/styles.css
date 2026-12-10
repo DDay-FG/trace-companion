@@ -224,26 +224,27 @@ html.glass-mode:not([data-theme="light"]) .tl-controls {
   text-shadow: var(--text-shadow-glass);
 }
 
+/* True Antinote-grade Liquid Glass Clear Preset (translucentAmount = 0) */
 html.glass-mode:not([data-theme="light"])[data-glass-preset="clear"] {
-  --ground: rgba(16, 18, 24, 0.14);
-  --surface-chrome: rgba(16, 18, 24, 0.20);
-  --surface: rgba(255, 255, 255, 0.05);
-  --surface-elevated: rgba(255, 255, 255, 0.09);
-  --surface-well: rgba(10, 12, 16, 0.28);
-  --surface-drawer: rgba(16, 18, 24, 0.80);
-  --surface-float: rgba(18, 20, 26, 0.90);
-  --text-shadow-glass: 0 1px 2px rgba(0, 0, 0, 0.34);
+  --ground: transparent;
+  --surface-chrome: rgba(0, 0, 0, 0.06);
+  --surface: rgba(255, 255, 255, 0.055);
+  --surface-elevated: rgba(255, 255, 255, 0.10);
+  --surface-well: rgba(0, 0, 0, 0.22);
+  --surface-drawer: rgba(12, 14, 18, 0.72);
+  --surface-float: rgba(14, 16, 22, 0.84);
+  --text-shadow-glass: 0 1px 3px rgba(0, 0, 0, 0.48);
 }
 
 html.glass-mode:not([data-theme="light"])[data-glass-preset="frosted"] {
-  --ground: rgba(16, 18, 24, 0.28);
-  --surface-chrome: rgba(16, 18, 24, 0.34);
+  --ground: rgba(12, 14, 18, 0.12);
+  --surface-chrome: rgba(12, 14, 18, 0.18);
   --surface: rgba(255, 255, 255, 0.05);
   --surface-elevated: rgba(255, 255, 255, 0.095);
-  --surface-well: rgba(10, 12, 16, 0.34);
-  --surface-drawer: rgba(16, 18, 24, 0.84);
-  --surface-float: rgba(18, 20, 26, 0.92);
-  --text-shadow-glass: 0 1px 2px rgba(0, 0, 0, 0.34);
+  --surface-well: rgba(10, 12, 16, 0.28);
+  --surface-drawer: rgba(14, 16, 22, 0.78);
+  --surface-float: rgba(16, 18, 24, 0.88);
+  --text-shadow-glass: 0 1px 2px rgba(0, 0, 0, 0.36);
 }
 
 html.glass-mode:not([data-theme="light"])[data-glass-preset="smoke"] {
@@ -276,23 +277,24 @@ html.glass-mode[data-theme="light"] {
 }
 
 html.glass-mode[data-theme="light"][data-glass-preset="clear"] {
-  --ground: rgba(245, 246, 247, 0.34);
-  --surface-chrome: rgba(245, 246, 247, 0.42);
-  --surface: rgba(255, 255, 255, 0.42);
-  --surface-elevated: rgba(255, 255, 255, 0.64);
+  --ground: transparent;
+  --surface-chrome: rgba(255, 255, 255, 0.14);
+  --surface: rgba(255, 255, 255, 0.32);
+  --surface-elevated: rgba(255, 255, 255, 0.56);
   --surface-well: rgba(19, 25, 32, 0.05);
-  --surface-drawer: rgba(245, 246, 247, 0.88);
-  --surface-float: rgba(255, 255, 255, 0.94);
+  --surface-drawer: rgba(248, 249, 251, 0.80);
+  --surface-float: rgba(255, 255, 255, 0.90);
+  --text-shadow-glass: 0 1px 2px rgba(255, 255, 255, 0.55);
 }
 
 html.glass-mode[data-theme="light"][data-glass-preset="frosted"] {
-  --ground: rgba(245, 246, 247, 0.46);
-  --surface-chrome: rgba(245, 246, 247, 0.56);
-  --surface: rgba(255, 255, 255, 0.52);
-  --surface-elevated: rgba(255, 255, 255, 0.74);
+  --ground: rgba(250, 251, 253, 0.18);
+  --surface-chrome: rgba(250, 251, 253, 0.26);
+  --surface: rgba(255, 255, 255, 0.44);
+  --surface-elevated: rgba(255, 255, 255, 0.68);
   --surface-well: rgba(19, 25, 32, 0.055);
-  --surface-drawer: rgba(245, 246, 247, 0.90);
-  --surface-float: rgba(255, 255, 255, 0.95);
+  --surface-drawer: rgba(248, 249, 251, 0.86);
+  --surface-float: rgba(255, 255, 255, 0.92);
 }
 
 html.glass-mode[data-theme="light"][data-glass-preset="smoke"] {
@@ -521,6 +523,14 @@ select:focus-visible {
 html.glass-mode:not(.native-glass) .app-shell.is-glass {
   backdrop-filter: blur(24px) saturate(130%);
   -webkit-backdrop-filter: blur(24px) saturate(130%);
+}
+
+html.glass-mode:not(.native-glass):not([data-theme="light"]) {
+  --ground: rgba(10, 12, 16, 0.90);
+}
+
+html.glass-mode:not(.native-glass)[data-theme="light"] {
+  --ground: rgba(242, 244, 248, 0.92);
 }
 
 /* ==========================================================================
