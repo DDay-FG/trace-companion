@@ -114,6 +114,12 @@ export function resolveAuxiliaryWatchPaths(
         targets.push(sessionDir);
       }
     }
+  } else if (provider === "codex") {
+    // Codex spawns sibling rollout-*.jsonl files in the same day directory
+    const dayDir = dirname(watchPath);
+    if (existsSync(dayDir)) {
+      targets.push(dayDir);
+    }
   }
 
   return targets;

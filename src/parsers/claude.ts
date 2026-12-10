@@ -48,6 +48,7 @@ type ClaudeParseState = {
   customTitle?: string;
   agentName?: string;
   firstUserPrompt?: string;
+  firstPromptWasCommand?: boolean;
   lastPrompt?: string;
 };
 
@@ -170,10 +171,69 @@ function extractSubagentLabel(filePath: string): string | undefined {
   return path.basename(filePath, ".jsonl");
 }
 
-const SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
+const SYSTEM_REMINDER_RE = /<system-reminder>([\s\S]*?)<\/system-reminder>/gi;
+const INTER_AGENT_REMINDER_RE =
+  /\b(?:SubagentHandback|SendMessage|teammate|subagent|coordinator|swarm)\b|Other agents active in this session|do not show|don't show|not visible to (?:the )?user|hidden from (?:the )?(?:user|human)/i;
+
+function extractInterAgentReminders(text: string): string[] {
+  const found: string[] = [];
+  SYSTEM_REMINDER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SYSTEM_REMINDER_RE.exec(text)) !== null) {
+    const inner = (match[1] ?? "").trim();
+    if (inner && INTER_AGENT_REMINDER_RE.test(inner)) {
+      found.push(inner);
+    }
+  }
+  SYSTEM_REMINDER_RE.lastIndex = 0;
+  return found;
+}
 
 function stripSystemReminders(text: string): string {
   return text.replace(SYSTEM_REMINDER_RE, "").trim();
+}
+
+function unwrapTeammateMessage(text: string): string {
+  const m = /^<teammate-message\b[^>]*>([\s\S]*?)<\/teammate-message>$/i.exec(
+    text.trim(),
+  );
+  if (m && m[1]?.trim()) return m[1].trim();
+  return text;
+}
+
+const LOCAL_COMMAND_OUT_RE =
+  /^\s*<local-command-(stdout|stderr|caveat)>([\s\S]*?)<\/local-command-\1>\s*$/i;
+const COMMAND_NAME_XML_RE =
+  /<command-name>\s*([\s\S]*?)\s*<\/command-name>/i;
+const COMMAND_ARGS_XML_RE =
+  /<command-args>\s*([\s\S]*?)\s*<\/command-args>/i;
+
+function normalizeClaudeCommandEnvelope(text: string): {
+  text: string;
+  isLocalOutput: boolean;
+  isSlashCommand: boolean;
+} {
+  const localMatch = LOCAL_COMMAND_OUT_RE.exec(text);
+  if (localMatch) {
+    const inner = (localMatch[2] ?? "").trim();
+    return {
+      text: inner || text.trim(),
+      isLocalOutput: true,
+      isSlashCommand: false,
+    };
+  }
+  const cmdMatch = COMMAND_NAME_XML_RE.exec(text);
+  if (cmdMatch) {
+    const name = (cmdMatch[1] ?? "").trim();
+    const args = (COMMAND_ARGS_XML_RE.exec(text)?.[1] ?? "").trim();
+    const formatted = args ? `${name} ${args}` : name;
+    return {
+      text: formatted || text.trim(),
+      isLocalOutput: false,
+      isSlashCommand: true,
+    };
+  }
+  return { text, isLocalOutput: false, isSlashCommand: false };
 }
 
 function inferCwdFromClaudeSlug(slug: string): string | undefined {
@@ -305,21 +365,32 @@ function applyClaudeLines(
         const block = rawBlock as Record<string, unknown>;
         const bType = typeof block.type === "string" ? block.type : "";
 
-        if (bType === "thinking") {
+        if (bType === "thinking" || bType === "redacted_thinking") {
           const thinkingText =
             typeof block.thinking === "string"
               ? block.thinking
               : typeof block.text === "string"
                 ? block.text
                 : "";
-          if (!thinkingText.trim()) continue;
-          const signals = detectSignals(thinkingText);
+          const hasOpaqueData =
+            bType === "redacted_thinking" ||
+            (typeof block.signature === "string" && block.signature.length > 0) ||
+            (typeof block.data === "string" && block.data.length > 0);
+          if (!thinkingText.trim() && !hasOpaqueData) continue;
+          const isOpaque = !thinkingText.trim();
+          const finalText = isOpaque
+            ? "Redacted thinking block (content withheld by Anthropic API)"
+            : thinkingText;
+          const signals = isOpaque ? [] : detectSignals(thinkingText);
           const item: TraceItem = {
             id: `cl-${lineIdx}-${bi}-think`,
             kind: "thinking",
-            text: thinkingText,
-            charCount: thinkingText.length,
+            text: finalText,
+            charCount: isOpaque ? 0 : thinkingText.length,
           };
+          if (isOpaque) {
+            item.opaqueReason = "Redacted thinking block (content withheld by Anthropic API)";
+          }
           if (timestamp) item.timestamp = timestamp;
           if (timestampMs !== undefined) item.timestampMs = timestampMs;
           if (model) item.model = model;
@@ -390,17 +461,106 @@ function applyClaudeLines(
     }
 
     if (type === "user") {
-      if (record.isMeta === true) continue;
       const msg = record.message as Record<string, unknown> | undefined;
       if (!msg || typeof msg !== "object") continue;
       const content = msg.content;
+      const isMeta = record.isMeta === true;
+      const isSidechain = record.isSidechain === true;
+      const effectiveSubagentId =
+        subagentId ||
+        (typeof record.agentId === "string" && record.agentId.trim()
+          ? record.agentId.trim()
+          : undefined);
+      const originObj =
+        record.origin && typeof record.origin === "object"
+          ? (record.origin as Record<string, unknown>)
+          : undefined;
+      const originKindHint =
+        typeof originObj?.kind === "string" ? originObj.kind : undefined;
+      const isSub = Boolean(effectiveSubagentId) || isSidechain;
+
+      const emitUserText = (
+        rawPiece: string,
+        suffix: string,
+        metaFlag: boolean,
+      ) => {
+        const interAgentReminders = extractInterAgentReminders(rawPiece);
+        for (let ri = 0; ri < interAgentReminders.length; ri++) {
+          const remText = interAgentReminders[ri]!;
+          const classifiedRem = classifyPromptOrigin({
+            text: remText,
+            rawText: `<system-reminder>${remText}</system-reminder>`,
+            provider: "claude",
+            isSubagent: isSub,
+            isFirstUserPrompt: false,
+            toAgentHint: effectiveSubagentId,
+            originKindHint,
+            isSystemMeta: true,
+          });
+          const remItem: TraceItem = {
+            id: `cl-${lineIdx}-${suffix}-rem${ri}`,
+            kind: "user",
+            text: remText,
+            charCount: remText.length,
+            origin: classifiedRem.origin,
+          };
+          if (timestamp) remItem.timestamp = timestamp;
+          if (timestampMs !== undefined) remItem.timestampMs = timestampMs;
+          if (effectiveSubagentId) remItem.subagentId = effectiveSubagentId;
+          if (classifiedRem.interAgent) remItem.interAgent = classifiedRem.interAgent;
+          pushNew(remItem);
+        }
+
+        const stripped = stripSystemReminders(rawPiece);
+        if (!stripped) return;
+        // Skip noisy non-orchestration isMeta payloads (e.g. image dimension hints)
+        if (metaFlag && !INTER_AGENT_REMINDER_RE.test(stripped)) {
+          return;
+        }
+        const cmdNorm = normalizeClaudeCommandEnvelope(
+          unwrapTeammateMessage(stripped),
+        );
+        const displayText = cmdNorm.text;
+        if (!displayText) return;
+        const isFirst = !state.firstUserPrompt;
+        const classified = classifyPromptOrigin({
+          text: displayText,
+          rawText: rawPiece,
+          provider: "claude",
+          isSubagent: isSub,
+          isFirstUserPrompt: isFirst,
+          toAgentHint: effectiveSubagentId,
+          originKindHint,
+          isSystemMeta: metaFlag || cmdNorm.isLocalOutput,
+        });
+        if (classified.origin !== "system") {
+          if (isFirst) {
+            state.firstUserPrompt = displayText;
+            state.firstPromptWasCommand = cmdNorm.isSlashCommand;
+          } else if (state.firstPromptWasCommand && !cmdNorm.isSlashCommand) {
+            state.firstUserPrompt = displayText;
+            state.firstPromptWasCommand = false;
+          }
+        }
+        const item: TraceItem = {
+          id: `cl-${lineIdx}-${suffix}`,
+          kind: "user",
+          text: displayText,
+          charCount: displayText.length,
+          origin: classified.origin,
+        };
+        if (timestamp) item.timestamp = timestamp;
+        if (timestampMs !== undefined) item.timestampMs = timestampMs;
+        if (effectiveSubagentId) item.subagentId = effectiveSubagentId;
+        if (classified.interAgent) item.interAgent = classified.interAgent;
+        pushNew(item);
+      };
 
       if (Array.isArray(content)) {
-        const userTextParts: string[] = [];
+        const rawUserTextParts: string[] = [];
         for (const rawBlock of content) {
           if (typeof rawBlock === "string") {
-            const cleaned = stripSystemReminders(rawBlock);
-            if (cleaned) userTextParts.push(cleaned);
+            if (rawBlock.trim()) rawUserTextParts.push(rawBlock);
             continue;
           }
           if (!rawBlock || typeof rawBlock !== "object") continue;
@@ -442,59 +602,17 @@ function applyClaudeLines(
               }
             }
           } else if (block.type === "text" && typeof block.text === "string") {
-            const cleaned = stripSystemReminders(block.text);
-            if (cleaned) userTextParts.push(cleaned);
+            if (block.text.trim()) rawUserTextParts.push(block.text);
           }
         }
 
-        const joined = userTextParts.join("\n").trim();
-        if (joined) {
-          const isFirst = !state.firstUserPrompt;
-          if (isFirst) state.firstUserPrompt = joined;
-          const classified = classifyPromptOrigin({
-            text: joined,
-            provider: "claude",
-            isSubagent: Boolean(subagentId),
-            isFirstUserPrompt: isFirst,
-            toAgentHint: subagentId,
-          });
-          const item: TraceItem = {
-            id: `cl-${lineIdx}-user`,
-            kind: "user",
-            text: joined,
-            charCount: joined.length,
-            origin: classified.origin,
-          };
-          if (timestamp) item.timestamp = timestamp;
-          if (timestampMs !== undefined) item.timestampMs = timestampMs;
-          if (subagentId) item.subagentId = subagentId;
-          if (classified.interAgent) item.interAgent = classified.interAgent;
-          pushNew(item);
+        const joinedRaw = rawUserTextParts.join("\n").trim();
+        if (joinedRaw) {
+          emitUserText(joinedRaw, "user", isMeta);
         }
       } else if (typeof content === "string") {
-        const text = stripSystemReminders(content);
-        if (text) {
-          const isFirst = !state.firstUserPrompt;
-          if (isFirst) state.firstUserPrompt = text;
-          const classified = classifyPromptOrigin({
-            text,
-            provider: "claude",
-            isSubagent: Boolean(subagentId),
-            isFirstUserPrompt: isFirst,
-            toAgentHint: subagentId,
-          });
-          const item: TraceItem = {
-            id: `cl-${lineIdx}-user`,
-            kind: "user",
-            text,
-            charCount: text.length,
-            origin: classified.origin,
-          };
-          if (timestamp) item.timestamp = timestamp;
-          if (timestampMs !== undefined) item.timestampMs = timestampMs;
-          if (subagentId) item.subagentId = subagentId;
-          if (classified.interAgent) item.interAgent = classified.interAgent;
-          pushNew(item);
+        if (content.trim()) {
+          emitUserText(content, "user", isMeta);
         }
       }
     }

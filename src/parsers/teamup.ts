@@ -58,12 +58,20 @@ const SUMMARY_CACHE = new Map<
 
 const LAST_ITEM_MAP = new Map<string, Map<string, string>>();
 
+const TEAMUP_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".venv",
+  "venv",
+  "dist",
+  "build",
+  "target",
+  ".next",
+]);
+
 export function discoverTeamupFiles(teamupDir: string): TeamupDiscoveredFile[] {
   const results: TeamupDiscoveredFile[] = [];
-  const projects = safeReaddir(teamupDir);
-  for (const projEntry of projects) {
-    if (!projEntry.isDirectory()) continue;
-    const runsDir = path.join(teamupDir, projEntry.name, ".teamup", "runs");
+  const collectRunsIn = (runsDir: string, project: string) => {
     const runEntries = safeReaddir(runsDir);
     for (const runEntry of runEntries) {
       if (!runEntry.isDirectory()) continue;
@@ -72,13 +80,39 @@ export function discoverTeamupFiles(teamupDir: string): TeamupDiscoveredFile[] {
       if (!st || !st.isFile()) continue;
       results.push({
         filePath: resultPath,
-        project: projEntry.name,
+        project,
         runName: runEntry.name,
         mtimeMs: st.mtimeMs,
         size: st.size,
       });
     }
-  }
+  };
+
+  const walk = (dir: string, depth: number, topProject?: string) => {
+    const entries = safeReaddir(dir);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === ".teamup") {
+        collectRunsIn(
+          path.join(dir, ".teamup", "runs"),
+          topProject || path.basename(dir) || "teamup",
+        );
+        continue;
+      }
+      if (entry.name.startsWith(".") || TEAMUP_SKIP_DIRS.has(entry.name)) {
+        continue;
+      }
+      if (depth < 3) {
+        walk(
+          path.join(dir, entry.name),
+          depth + 1,
+          topProject || entry.name,
+        );
+      }
+    }
+  };
+
+  walk(teamupDir, 0);
   return results;
 }
 
@@ -154,18 +188,35 @@ function parseTeamupEvents(
 
       if (itType === "reasoning" && type === "item.completed") {
         const text = typeof it.text === "string" ? it.text.trim() : "";
-        if (!text) continue;
-        const signals = detectSignals(text);
-        const item: TraceItem = {
-          id: `tu-reason-${itId}`,
-          kind: "thinking",
-          text,
-          charCount: text.length,
-        };
-        if (ts) item.timestamp = ts;
-        if (model) item.model = model;
-        if (signals.length > 0) item.signals = signals;
-        items.push(item);
+        const hasEncrypted =
+          typeof it.encrypted_content === "string" &&
+          it.encrypted_content.trim().length > 0;
+        if (text) {
+          const signals = detectSignals(text);
+          const item: TraceItem = {
+            id: `tu-reason-${itId}`,
+            kind: "thinking",
+            text,
+            charCount: text.length,
+          };
+          if (ts) item.timestamp = ts;
+          if (model) item.model = model;
+          if (signals.length > 0) item.signals = signals;
+          items.push(item);
+        } else if (hasEncrypted) {
+          const opaqueReason =
+            "Encrypted reasoning block (summary withheld by provider)";
+          const item: TraceItem = {
+            id: `tu-reason-${itId}`,
+            kind: "thinking",
+            text: opaqueReason,
+            charCount: 0,
+            opaqueReason,
+          };
+          if (ts) item.timestamp = ts;
+          if (model) item.model = model;
+          items.push(item);
+        }
       } else if (itType === "agent_message" && type === "item.completed") {
         const text = typeof it.text === "string" ? it.text.trim() : "";
         if (!text) continue;
@@ -248,17 +299,47 @@ function parseTeamupEvents(
         const block = rawBlock as Record<string, unknown>;
         if (block.type === "thinking" && typeof block.thinking === "string") {
           const text = block.thinking.trim();
-          if (!text) continue;
-          const signals = detectSignals(text);
+          const hasSignature =
+            typeof block.signature === "string" &&
+            block.signature.trim().length > 0;
+          if (text) {
+            const signals = detectSignals(text);
+            const item: TraceItem = {
+              id: `tu-${i}-${bi}-think`,
+              kind: "thinking",
+              text,
+              charCount: text.length,
+            };
+            if (ts) item.timestamp = ts;
+            if (model) item.model = model;
+            if (signals.length > 0) item.signals = signals;
+            items.push(item);
+          } else if (hasSignature) {
+            const opaqueReason =
+              "Redacted thinking block (content withheld by Anthropic API)";
+            const item: TraceItem = {
+              id: `tu-${i}-${bi}-think`,
+              kind: "thinking",
+              text: opaqueReason,
+              charCount: 0,
+              opaqueReason,
+            };
+            if (ts) item.timestamp = ts;
+            if (model) item.model = model;
+            items.push(item);
+          }
+        } else if (block.type === "redacted_thinking") {
+          const opaqueReason =
+            "Redacted thinking block (content withheld by Anthropic API)";
           const item: TraceItem = {
-            id: `tu-${i}-${bi}-think`,
+            id: `tu-${i}-${bi}-redacted-think`,
             kind: "thinking",
-            text,
-            charCount: text.length,
+            text: opaqueReason,
+            charCount: 0,
+            opaqueReason,
           };
           if (ts) item.timestamp = ts;
           if (model) item.model = model;
-          if (signals.length > 0) item.signals = signals;
           items.push(item);
         } else if (block.type === "text" && typeof block.text === "string") {
           const text = block.text.trim();

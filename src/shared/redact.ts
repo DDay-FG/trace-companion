@@ -164,7 +164,7 @@ function redactTraceItemWithCompiled(
   const next: TraceItem = {
     ...item,
     text,
-    charCount: text.length,
+    charCount: item.opaqueReason ? 0 : text.length,
   };
   if (item.model !== undefined) {
     next.model = redactTextWithCompiled(item.model, customRe);
@@ -178,7 +178,10 @@ function redactTraceItemWithCompiled(
   if (item.interAgent !== undefined) {
     next.interAgent = redactInterAgentWithCompiled(item.interAgent, customRe);
   }
-  if (item.kind === "thinking") {
+  if (item.opaqueReason !== undefined) {
+    next.opaqueReason = redactTextWithCompiled(item.opaqueReason, customRe);
+  }
+  if (item.kind === "thinking" && !item.opaqueReason) {
     const signals = detectSignals(text);
     if (signals.length > 0) {
       next.signals = signals;
@@ -293,13 +296,16 @@ export function redactTimelineResponse(
         ...ev,
         sessionTitle: redactTextWithCompiled(ev.sessionTitle, customRe),
         text,
-        charCount: text.length,
+        charCount: ev.opaqueReason ? 0 : text.length,
       };
       if (ev.model !== undefined) {
         next.model = redactTextWithCompiled(ev.model, customRe);
       }
       if (ev.interAgent !== undefined) {
         next.interAgent = redactInterAgentWithCompiled(ev.interAgent, customRe);
+      }
+      if (ev.opaqueReason !== undefined) {
+        next.opaqueReason = redactTextWithCompiled(ev.opaqueReason, customRe);
       }
       if (ev.tool !== undefined) {
         next.tool = redactToolWithCompiled(ev.tool, customRe);
@@ -309,7 +315,7 @@ export function redactTimelineResponse(
           redactToolWithCompiled(t, customRe),
         );
       }
-      if (ev.kind === "thinking") {
+      if (ev.kind === "thinking" && !ev.opaqueReason) {
         const signals = detectSignals(text);
         if (signals.length > 0) {
           next.signals = signals;
@@ -353,8 +359,10 @@ export function redactSessionDetail(
   let signalCount = 0;
   for (const item of items) {
     if (item.kind === "thinking") {
-      thinkingCount += 1;
-      thinkingChars += item.charCount;
+      if (!item.opaqueReason) {
+        thinkingCount += 1;
+        thinkingChars += item.charCount;
+      }
       signalCount += item.signals?.length ?? 0;
     }
   }

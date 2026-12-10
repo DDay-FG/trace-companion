@@ -79,22 +79,36 @@ function PromptBlock({
   const timeLabel = formatClockTime(item.timestamp);
 
   const isAgentPrompt = item.origin === "agent" || Boolean(item.interAgent);
+  const isSystemPrompt = !isAgentPrompt && item.origin === "system";
   const fromAgent = item.interAgent?.fromAgent;
   const toAgent = item.interAgent?.toAgent ?? formatProviderTag(provider);
   const fromLab = detectLabFromName(fromAgent);
   const toLab = detectLabFromName(toAgent) ?? provider;
 
+  const promptStateClass = isAgentPrompt
+    ? " is-agent-prompt"
+    : isSystemPrompt
+      ? " is-system-prompt"
+      : " is-human-prompt";
+  const ariaLabel = isAgentPrompt
+    ? item.kind === "system"
+      ? "Inter-agent message"
+      : "Agent-submitted prompt"
+    : isSystemPrompt
+      ? "System prompt"
+      : "Human prompt";
+
   return (
     <section
-      className={`prompt-block${isAgentPrompt ? " is-agent-prompt" : " is-human-prompt"}`}
-      aria-label={isAgentPrompt ? "Agent-submitted prompt" : "Human prompt"}
+      className={`prompt-block${promptStateClass}`}
+      aria-label={ariaLabel}
     >
       <div className="prompt-head">
         {isAgentPrompt ? (
           <>
             <span className="origin-label origin-label-agent">
               <InterAgentIcon size={11} />
-              <span>Agent prompt</span>
+              <span>{item.kind === "system" ? "Inter-agent" : "Agent prompt"}</span>
             </span>
             {fromAgent && (
               <span className="agent-route">
@@ -113,6 +127,14 @@ function PromptBlock({
                 <span className="channel-tag">{item.interAgent.channel}</span>
               </>
             )}
+          </>
+        ) : isSystemPrompt ? (
+          <>
+            <span className="origin-label origin-label-system">System</span>
+            <ArrowRightIcon size={10} className="route-arrow" />
+            <span className="lab-tag" data-lab={provider}>
+              {formatProviderTag(provider)}
+            </span>
           </>
         ) : (
           <>
@@ -162,6 +184,37 @@ function AssistantBlock({
         <LabHighlightedText text={item.text} />
       </div>
     </section>
+  );
+}
+
+function SystemLineBlock({ item }: { item: TraceItem }) {
+  const isLong = item.text.length > 200;
+  const [expanded, setExpanded] = useState(false);
+  const displayText =
+    isLong && !expanded ? `${item.text.slice(0, 180).trimEnd()}...` : item.text;
+  const timeLabel = formatClockTime(item.timestamp);
+
+  return (
+    <div className="system-line">
+      <div className="system-line-head">
+        <span className="origin-label origin-label-system">System</span>
+        {timeLabel && <time className="block-time">{timeLabel}</time>}
+      </div>
+      <div className="system-text">
+        <LabHighlightedText text={displayText} />
+      </div>
+      {isLong && (
+        <button
+          type="button"
+          className="text-toggle-btn"
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          {expanded
+            ? "Collapse system notice"
+            : `Show full system notice (${formatChars(item.text.length)} chars)`}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -470,6 +523,9 @@ export function TraceStream({
       : parentContext?.subagents ?? [];
   const leadSummary = parentContext?.leadSummary ?? summary;
   const hasTools = detail.items.some((i) => i.kind === "tool");
+  const opaqueThinkingCount = detail.items.filter(
+    (i) => i.kind === "thinking" && Boolean(i.opaqueReason),
+  ).length;
 
   const statusLabel =
     streamStatus === "connected"
@@ -551,6 +607,17 @@ export function TraceStream({
               <span className="meta-stat" title={`Session ${shortSessionId(summary.id)}`}>
                 {formatNumber(summary.thinkingCount)} thinking
               </span>
+              {opaqueThinkingCount > 0 && (
+                <>
+                  <span className="meta-middot" aria-hidden="true">·</span>
+                  <span
+                    className="meta-stat meta-stat-withheld"
+                    title="Reasoning turns encrypted or redacted by the provider API"
+                  >
+                    {formatNumber(opaqueThinkingCount)} withheld
+                  </span>
+                </>
+              )}
               {summary.toolCount > 0 && (
                 <>
                   <span className="meta-middot" aria-hidden="true">·</span>
@@ -838,14 +905,17 @@ export function TraceStream({
                   );
                 }
 
-                return (
-                  <div key={item.id} className="system-line">
-                    <span className="system-label">System</span>
-                    <span className="system-text">
-                      <LabHighlightedText text={item.text} />
-                    </span>
-                  </div>
-                );
+                if (item.kind === "system" && (item.interAgent || item.origin === "agent")) {
+                  return (
+                    <PromptBlock
+                      key={item.id}
+                      item={item}
+                      provider={summary.provider}
+                    />
+                  );
+                }
+
+                return <SystemLineBlock key={item.id} item={item} />;
               })}
             </div>
           )}

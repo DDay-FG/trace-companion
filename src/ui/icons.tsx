@@ -104,6 +104,26 @@ export function GlassIcon({ size = 13, className }: IconProps) {
   );
 }
 
+export function LockIcon({ size = 11, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
+      <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
+    </svg>
+  );
+}
+
 export function SearchIcon({ size = 13, className }: IconProps) {
   return (
     <svg

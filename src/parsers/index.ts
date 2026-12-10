@@ -107,12 +107,13 @@ function collectCandidates(
   }
 
   if (!provider || provider === "codex") {
-    for (const f of discoverCodexFiles(roots.codexDir)) {
+    for (const f of discoverCodexFiles(roots.codexDir, includeSubagents)) {
       candidates.push({
         provider: "codex",
         filePath: f.filePath,
         rootDir: roots.codexDir,
         mtimeMs: f.mtimeMs,
+        parentFilePath: f.parentFilePath,
       });
     }
   }
@@ -162,8 +163,12 @@ function summarizeCandidate(c: Candidate): SessionSummary | null {
         : undefined;
       return summarizeClaudeFile(c.filePath, c.rootDir, parentId);
     }
-    case "codex":
-      return summarizeCodexFile(c.filePath, c.rootDir);
+    case "codex": {
+      const parentId = c.parentFilePath
+        ? encodeSessionId("codex", c.parentFilePath, c.rootDir)
+        : undefined;
+      return summarizeCodexFile(c.filePath, c.rootDir, parentId);
+    }
     case "agy":
       return summarizeAgyFile(c.filePath, c.rootDir);
     case "grok":
@@ -297,7 +302,7 @@ export async function readSession(
         detail = {
           summary: parsed.summary,
           items: parsed.items,
-          subagents: [],
+          subagents: parsed.subagents,
           linkedRuns: [],
           byteOffset: parsed.byteOffset,
         };

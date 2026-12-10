@@ -141,6 +141,7 @@ export function buildTimeline(details: SessionDetail[]): TimelineResponse {
             : {}),
           ...(item.origin ? { origin: item.origin } : {}),
           ...(item.interAgent ? { interAgent: item.interAgent } : {}),
+          ...(item.opaqueReason ? { opaqueReason: item.opaqueReason } : {}),
         };
         sortable.push({ event, laneIdx, itemIdx });
         activeThinking = event;

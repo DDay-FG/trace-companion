@@ -333,22 +333,43 @@ function applyGrokLines(
 
     if (type === "reasoning") {
       const text = extractGrokReasoning(record);
-      if (!text) continue;
-      const signals = detectSignals(text);
-      const item: TraceItem = {
-        id:
-          typeof record.id === "string" && record.id
-            ? `gk-reason-${record.id}-${lineIdx}`
-            : `gk-${lineIdx}-reason`,
-        kind: "thinking",
-        text,
-        charCount: text.length,
-      };
-      if (timestamp) item.timestamp = timestamp;
-      if (timestampMs !== undefined) item.timestampMs = timestampMs;
-      if (state.model) item.model = state.model;
-      if (signals.length > 0) item.signals = signals;
-      pushNew(item);
+      const hasEncrypted =
+        typeof record.encrypted_content === "string" &&
+        record.encrypted_content.trim().length > 0;
+      if (text) {
+        const signals = detectSignals(text);
+        const item: TraceItem = {
+          id:
+            typeof record.id === "string" && record.id
+              ? `gk-reason-${record.id}-${lineIdx}`
+              : `gk-${lineIdx}-reason`,
+          kind: "thinking",
+          text,
+          charCount: text.length,
+        };
+        if (timestamp) item.timestamp = timestamp;
+        if (timestampMs !== undefined) item.timestampMs = timestampMs;
+        if (state.model) item.model = state.model;
+        if (signals.length > 0) item.signals = signals;
+        pushNew(item);
+      } else if (hasEncrypted) {
+        const opaqueReason =
+          "Encrypted reasoning block (summary withheld by provider)";
+        const item: TraceItem = {
+          id:
+            typeof record.id === "string" && record.id
+              ? `gk-reason-${record.id}-${lineIdx}`
+              : `gk-${lineIdx}-reason`,
+          kind: "thinking",
+          text: opaqueReason,
+          charCount: 0,
+          opaqueReason,
+        };
+        if (timestamp) item.timestamp = timestamp;
+        if (timestampMs !== undefined) item.timestampMs = timestampMs;
+        if (state.model) item.model = state.model;
+        pushNew(item);
+      }
       continue;
     }
 

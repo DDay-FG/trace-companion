@@ -31,6 +31,7 @@ import {
   ChevronRightIcon,
   CloseIcon,
   InterAgentIcon,
+  LockIcon,
   MinusIcon,
   PlusIcon,
 } from "../icons.tsx";
@@ -217,9 +218,15 @@ function TimelineCard({
   }, [signals]);
 
   const isHumanPrompt = event.kind === "human-prompt";
+  const isSystemPrompt =
+    event.kind === "agent-prompt" &&
+    event.origin === "system" &&
+    !event.interAgent;
   const isAgentOrInter =
-    event.kind === "agent-prompt" || event.kind === "inter-agent";
+    !isSystemPrompt &&
+    (event.kind === "agent-prompt" || event.kind === "inter-agent");
   const isThinking = event.kind === "thinking";
+  const isOpaqueThinking = isThinking && Boolean(event.opaqueReason);
   const isReply = event.kind === "assistant";
   const isStandaloneTool = event.kind === "tool";
 
@@ -237,7 +244,7 @@ function TimelineCard({
 
   return (
     <article
-      className={`tl-card tl-card-${event.kind} tl-zoom-${zoom}${expanded ? " is-expanded" : ""}${pinned ? " is-pinned" : ""}${isNew ? " is-entering" : ""}`}
+      className={`tl-card tl-card-${event.kind} tl-zoom-${zoom}${isSystemPrompt ? " is-system-prompt" : ""}${isOpaqueThinking ? " is-opaque" : ""}${expanded ? " is-expanded" : ""}${pinned ? " is-pinned" : ""}${isNew ? " is-entering" : ""}`}
       data-event-id={event.id}
       data-lab={isHumanPrompt ? undefined : event.provider}
       tabIndex={0}
@@ -253,6 +260,14 @@ function TimelineCard({
           {isHumanPrompt ? (
             <>
               <span className="origin-label origin-label-human">YOU</span>
+              <ArrowRightIcon size={10} className="route-arrow" />
+              <span className="lab-tag" data-lab={event.provider}>
+                {formatProviderTag(event.provider)}
+              </span>
+            </>
+          ) : isSystemPrompt ? (
+            <>
+              <span className="origin-label origin-label-system">System</span>
               <ArrowRightIcon size={10} className="route-arrow" />
               <span className="lab-tag" data-lab={event.provider}>
                 {formatProviderTag(event.provider)}
@@ -300,13 +315,15 @@ function TimelineCard({
                 </>
               )}
               <span className="tl-kind-label">
-                {isThinking
-                  ? "Thinking"
-                  : isReply
-                    ? "Reply"
-                    : isStandaloneTool
-                      ? event.tool?.name || "Tool"
-                      : ""}
+                {isOpaqueThinking
+                  ? "Withheld"
+                  : isThinking
+                    ? "Thinking"
+                    : isReply
+                      ? "Reply"
+                      : isStandaloneTool
+                        ? event.tool?.name || "Tool"
+                        : ""}
               </span>
             </>
           )}
@@ -349,6 +366,11 @@ function TimelineCard({
         {isStandaloneTool && event.tool ? (
           <span className="tl-tool-preview">
             {event.tool.summary || event.text}
+          </span>
+        ) : isOpaqueThinking ? (
+          <span className="tl-opaque-note">
+            <LockIcon size={10} />
+            <span>{event.opaqueReason}</span>
           </span>
         ) : isThinking ? (
           <TraceProse text={event.text} signals={signals} itemId={event.id} />

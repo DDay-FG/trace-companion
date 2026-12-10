@@ -49,6 +49,7 @@ export type TraceItem = {
   subagentId?: string;
   origin?: PromptOrigin;
   interAgent?: InterAgentMeta;
+  opaqueReason?: string;
 };
 
 export type SessionSummary = {
@@ -151,6 +152,7 @@ export type TimelineEvent = {
   interAgent?: InterAgentMeta;
   associatedTools?: ToolEvent[];
   tool?: ToolEvent;
+  opaqueReason?: string;
 };
 
 export type TimelineResponse = {
