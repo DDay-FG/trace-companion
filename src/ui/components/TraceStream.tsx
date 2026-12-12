@@ -23,6 +23,7 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   InterAgentIcon,
+  SubagentIcon,
   TimelineIcon,
 } from "../icons.tsx";
 import { detectLabFromName, LabHighlightedText } from "../labHighlight.tsx";
@@ -78,35 +79,85 @@ function PromptBlock({
     isLong && !expanded ? `${item.text.slice(0, 380).trimEnd()}...` : item.text;
   const timeLabel = formatClockTime(item.timestamp);
 
-  const isAgentPrompt = item.origin === "agent" || Boolean(item.interAgent);
-  const isSystemPrompt = !isAgentPrompt && item.origin === "system";
+  const isSubagentPrompt = item.origin === "subagent";
+  const isAgentPrompt =
+    !isSubagentPrompt && (item.origin === "agent" || Boolean(item.interAgent));
+  const isSystemPrompt =
+    !isSubagentPrompt && !isAgentPrompt && item.origin === "system";
   const fromAgent = item.interAgent?.fromAgent;
   const toAgent = item.interAgent?.toAgent ?? formatProviderTag(provider);
   const fromLab = detectLabFromName(fromAgent);
   const toLab = detectLabFromName(toAgent) ?? provider;
+  const subagentRole = isSubagentPrompt
+    ? item.subagentLabel || (item.subagentId && item.subagentId !== "subagent" ? item.subagentId : undefined)
+    : undefined;
 
-  const promptStateClass = isAgentPrompt
-    ? " is-agent-prompt"
-    : isSystemPrompt
-      ? " is-system-prompt"
-      : " is-human-prompt";
-  const ariaLabel = isAgentPrompt
-    ? item.kind === "system"
-      ? "Inter-agent message"
-      : "Agent-submitted prompt"
-    : isSystemPrompt
-      ? "System prompt"
-      : "Human prompt";
+  const promptStateClass = isSubagentPrompt
+    ? " is-subagent-prompt"
+    : isAgentPrompt
+      ? " is-agent-prompt"
+      : isSystemPrompt
+        ? " is-system-prompt"
+        : " is-human-prompt";
+  const ariaLabel = isSubagentPrompt
+    ? subagentRole
+      ? `Subagent prompt (${subagentRole})`
+      : "Subagent prompt"
+    : isAgentPrompt
+      ? item.kind === "system"
+        ? "Inter-agent message"
+        : "Agent-submitted prompt"
+      : isSystemPrompt
+        ? "System prompt"
+        : "Human prompt";
 
   return (
     <section
       className={`prompt-block${promptStateClass}`}
+      data-origin={item.origin ?? "human"}
       aria-label={ariaLabel}
     >
       <div className="prompt-head">
-        {isAgentPrompt ? (
+        {isSubagentPrompt ? (
           <>
-            <span className="origin-label origin-label-agent">
+            <span className="origin-label origin-label-subagent" data-origin="subagent">
+              <SubagentIcon size={11} />
+              <span>SUBAGENT</span>
+              {subagentRole && (
+                <>
+                  <span className="origin-role-sep" aria-hidden="true">·</span>
+                  <span className="origin-role-name">{subagentRole}</span>
+                </>
+              )}
+            </span>
+            {fromAgent ? (
+              <span className="agent-route">
+                <span className="lab-tag" data-lab={fromLab ?? undefined}>
+                  {fromAgent.toUpperCase()}
+                </span>
+                <ArrowRightIcon size={10} className="route-arrow" />
+                <span className="lab-tag" data-lab={toLab}>
+                  {toAgent.toUpperCase()}
+                </span>
+              </span>
+            ) : (
+              <>
+                <ArrowRightIcon size={10} className="route-arrow" />
+                <span className="lab-tag" data-lab={provider}>
+                  {formatProviderTag(provider)}
+                </span>
+              </>
+            )}
+            {item.interAgent?.channel && (
+              <>
+                <span className="meta-middot" aria-hidden="true">·</span>
+                <span className="channel-tag">{item.interAgent.channel}</span>
+              </>
+            )}
+          </>
+        ) : isAgentPrompt ? (
+          <>
+            <span className="origin-label origin-label-agent" data-origin="agent">
               <InterAgentIcon size={11} />
               <span>{item.kind === "system" ? "Inter-agent" : "Agent prompt"}</span>
             </span>
@@ -130,7 +181,7 @@ function PromptBlock({
           </>
         ) : isSystemPrompt ? (
           <>
-            <span className="origin-label origin-label-system">System</span>
+            <span className="origin-label origin-label-system" data-origin="system">System</span>
             <ArrowRightIcon size={10} className="route-arrow" />
             <span className="lab-tag" data-lab={provider}>
               {formatProviderTag(provider)}
@@ -138,7 +189,7 @@ function PromptBlock({
           </>
         ) : (
           <>
-            <span className="origin-label origin-label-human">YOU</span>
+            <span className="origin-label origin-label-human" data-origin="human">YOU</span>
             <ArrowRightIcon size={10} className="route-arrow" />
             <span className="lab-tag" data-lab={provider}>
               {formatProviderTag(provider)}
@@ -905,7 +956,10 @@ export function TraceStream({
                   );
                 }
 
-                if (item.kind === "system" && (item.interAgent || item.origin === "agent")) {
+                if (
+                  item.kind === "system" &&
+                  (item.interAgent || item.origin === "agent" || item.origin === "subagent")
+                ) {
                   return (
                     <PromptBlock
                       key={item.id}

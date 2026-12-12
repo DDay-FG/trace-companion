@@ -15,7 +15,7 @@ export type SignalMatch = {
   end: number;
 };
 
-export type PromptOrigin = "human" | "agent" | "system";
+export type PromptOrigin = "human" | "subagent" | "agent" | "system";
 
 export type InterAgentMeta = {
   channel?: "teamup" | "swarm" | "subagent" | "hcom" | "peer";
@@ -47,6 +47,7 @@ export type TraceItem = {
   tool?: ToolEvent;
   model?: string;
   subagentId?: string;
+  subagentLabel?: string;
   origin?: PromptOrigin;
   interAgent?: InterAgentMeta;
   opaqueReason?: string;
@@ -117,6 +118,7 @@ export type HerdrSnapshotResponse = {
 
 export type TimelineEventKind =
   | "human-prompt"
+  | "subagent-prompt"
   | "agent-prompt"
   | "inter-agent"
   | "thinking"
@@ -149,6 +151,7 @@ export type TimelineEvent = {
   charCount: number;
   signals?: SignalMatch[];
   origin?: PromptOrigin;
+  subagentLabel?: string;
   interAgent?: InterAgentMeta;
   associatedTools?: ToolEvent[];
   tool?: ToolEvent;

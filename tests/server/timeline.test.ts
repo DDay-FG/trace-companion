@@ -269,6 +269,21 @@ describe("timeline builder and endpoints", () => {
           charCount: 49,
         },
         {
+          id: "u-sub",
+          kind: "user",
+          origin: "subagent",
+          subagentLabel: "swift-worker",
+          interAgent: {
+            channel: "swarm",
+            fromAgent: "coordinator",
+            toAgent: "swift-worker",
+          },
+          timestamp: new Date(t0 + 3250).toISOString(),
+          timestampMs: t0 + 3250,
+          text: "/write-swift",
+          charCount: 12,
+        },
+        {
           id: "th-codex",
           kind: "thinking",
           timestamp: new Date(t0 + 3500).toISOString(),
@@ -298,9 +313,13 @@ describe("timeline builder and endpoints", () => {
       "thinking:sess-claude:th1",
       "inter-agent:sess-claude:ia1",
       "agent-prompt:sess-codex:u-agent",
+      "subagent-prompt:sess-codex:u-sub",
       "thinking:sess-codex:th-codex",
       "assistant:sess-claude:a1",
     ]);
+    const subEv = timeline.events.find((e) => e.id === "sess-codex:u-sub")!;
+    expect(subEv.origin).toBe("subagent");
+    expect(subEv.subagentLabel).toBe("swift-worker");
 
     // Verify chronological monotonicity
     for (let i = 1; i < timeline.events.length; i++) {

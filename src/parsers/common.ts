@@ -751,11 +751,55 @@ function extractLabNameFromText(text: string): string | undefined {
   return undefined;
 }
 
+function normalizeSubagentLabel(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^@+/, "");
+  if (!cleaned) return undefined;
+  const lower = cleaned.toLowerCase();
+  if (
+    lower === "subagent" ||
+    lower === "agent" ||
+    lower === "agy" ||
+    lower === "claude" ||
+    lower === "codex" ||
+    lower === "grok" ||
+    lower === "system" ||
+    lower === "peer"
+  ) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function extractSwarmRoleFromText(text: string): string | undefined {
+  const forMention = /\bfor\s+@([a-z0-9][a-z0-9_-]{0,31})\b/i.exec(text);
+  if (forMention?.[1]) return normalizeSubagentLabel(forMention[1]);
+  const identityLine =
+    /\bYou are\s+([a-z0-9][a-z0-9_-]{0,31}),\s+one agent in a swarm\b/i.exec(text);
+  if (identityLine?.[1]) return normalizeSubagentLabel(identityLine[1]);
+  return undefined;
+}
+
+function isBareSkillSlashInjection(text: string, rawText?: string): boolean {
+  const trimmed = text.trim();
+  if (!/^\/[a-z0-9][a-z0-9._-]*$/i.test(trimmed)) return false;
+  if (!rawText) return false;
+  return (
+    /\[Slash Command\]:/i.test(rawText) ||
+    /<SKILL>[\s\S]*?The user has explicitly invoked the \([^)]+\) skill/i.test(rawText) ||
+    /<ADDITIONAL_METADATA>[\s\S]*?The user has mentioned some items in the form @\[ITEM\]/i.test(
+      rawText,
+    )
+  );
+}
+
 export function classifyPromptOrigin(params: {
   text: string;
   rawText?: string;
   provider: Provider;
   isSubagent?: boolean;
+  subagentLabel?: string;
+  afterSwarmWait?: boolean;
   isFirstUserPrompt?: boolean;
   hasExplicitHumanRequest?: boolean;
   fromAgentHint?: string;
@@ -763,16 +807,22 @@ export function classifyPromptOrigin(params: {
   originKindHint?: string;
   isHeadlessExec?: boolean;
   isSystemMeta?: boolean;
-}): { origin: PromptOrigin; interAgent?: InterAgentMeta } {
+}): { origin: PromptOrigin; interAgent?: InterAgentMeta; subagentLabel?: string } {
   const combined = params.rawText ? `${params.rawText}\n${params.text}` : params.text;
   const summary = firstSingleLine(params.text, 100);
   const target = params.toAgentHint || params.provider;
+  const hintLabel =
+    normalizeSubagentLabel(params.subagentLabel) ??
+    (params.isSubagent ? normalizeSubagentLabel(params.toAgentHint) : undefined);
 
-  // 1. Teamup runs or agent-started teamup prompts (even when wrapped in <USER_REQUEST>)
+  // 1. Teamup runs or agent-started cross-lab prompts (even when wrapped in <USER_REQUEST>)
   if (
     params.provider === "teamup" ||
-    /you were started by another agent through teamup/i.test(combined) ||
-    /\b(?:started|called|invoked)\s+(?:via|through|by)\s+teamup\b/i.test(combined)
+    /\byou were started by another agent\b/i.test(combined) ||
+    /\b(?:started|called|invoked)\s+(?:via|through|by)\s+teamup\b/i.test(combined) ||
+    /^\s*(?:\/plan\s+(?:dgm\s+)?)?(?:#\s*One-pass independent audit of a system design|You are an auditor from a different AI lab|The owner of this project wants one open pass from a model built by a different lab)\b/i.test(
+      params.text,
+    )
   ) {
     const fromAgent =
       params.fromAgentHint ||
@@ -795,8 +845,10 @@ export function classifyPromptOrigin(params: {
   if (teammateMatch || /<teammate-message\b/i.test(combined)) {
     const fromAgent =
       teammateMatch?.[1]?.trim() || params.fromAgentHint || "team-lead";
+    const subLabel = normalizeSubagentLabel(fromAgent) ?? hintLabel;
     return {
-      origin: "agent",
+      origin: "subagent",
+      ...(subLabel ? { subagentLabel: subLabel } : {}),
       interAgent: {
         channel: "subagent",
         fromAgent,
@@ -817,8 +869,10 @@ export function classifyPromptOrigin(params: {
     const fromAgent =
       params.fromAgentHint ||
       (taskIdMatch?.[1] ? `task:${taskIdMatch[1].trim()}` : "subagent");
+    const subLabel = normalizeSubagentLabel(fromAgent) ?? hintLabel;
     return {
-      origin: "agent",
+      origin: "subagent",
+      ...(subLabel ? { subagentLabel: subLabel } : {}),
       interAgent: {
         channel: "subagent",
         fromAgent,
@@ -836,33 +890,46 @@ export function classifyPromptOrigin(params: {
   if (msgTypeMatch) {
     const sender = msgTypeMatch[2]?.trim() || params.fromAgentHint || "agent";
     const taskMatch = /Task name:\s*([^\n\r]+)/i.exec(combined);
+    const resolvedTarget = taskMatch?.[1]?.trim() || target;
+    const subLabel =
+      hintLabel ?? normalizeSubagentLabel(taskMatch?.[1]?.trim()) ?? normalizeSubagentLabel(sender);
     return {
-      origin: "agent",
+      origin: "subagent",
+      ...(subLabel ? { subagentLabel: subLabel } : {}),
       interAgent: {
         channel: "subagent",
         fromAgent: sender,
-        toAgent: taskMatch?.[1]?.trim() || target,
+        toAgent: resolvedTarget,
         summary,
       },
     };
   }
 
-  // 5. Swarm board messages / worker assignments
-  if (
-    /\[swarm\]/i.test(combined) ||
+  // 5. Swarm board messages, wakeups, and worker assignments ([swarm], [board], <swarm_worker>)
+  const hasSwarmEnvelope =
+    /(?:^|[\n\r=])\[swarm\]/i.test(combined) ||
+    /(?:^|[\n\r=])\[board\]/i.test(combined) ||
+    /<SYSTEM_MESSAGE>[\s\S]*?\[(?:swarm|board)\]/i.test(combined) ||
     /new board message/i.test(combined) ||
     /Swarm Worker/i.test(combined) ||
     /Your assignment \(recorded on the board/i.test(combined) ||
     /You have just started\.\s*Your assignment/i.test(combined) ||
-    /<swarm_worker>/i.test(combined)
-  ) {
-    const forMatch = /for @([a-z0-9_-]+)/i.exec(combined);
-    const toAgent = forMatch?.[1] || target;
+    /<swarm_worker>/i.test(combined);
+  if (hasSwarmEnvelope) {
+    const extractedRole = extractSwarmRoleFromText(combined);
+    const toAgent = extractedRole || target;
     const fromAgent = /recorded on the board/i.test(combined)
       ? "coordinator"
       : params.fromAgentHint || "swarm";
+    const subLabel =
+      extractedRole ??
+      hintLabel ??
+      (fromAgent !== "coordinator" && fromAgent !== "system"
+        ? normalizeSubagentLabel(fromAgent)
+        : undefined);
     return {
-      origin: "agent",
+      origin: "subagent",
+      ...(subLabel ? { subagentLabel: subLabel } : {}),
       interAgent: {
         channel: "swarm",
         fromAgent,
@@ -902,8 +969,11 @@ export function classifyPromptOrigin(params: {
     /Other agents active in this session,\s*addressable via SendMessage/i.test(combined) ||
     /The coordinator sent a message while you were working/i.test(combined)
   ) {
+    const subLabel =
+      hintLabel ?? normalizeSubagentLabel(params.fromAgentHint);
     return {
-      origin: "agent",
+      origin: "subagent",
+      ...(subLabel ? { subagentLabel: subLabel } : {}),
       interAgent: {
         channel: "subagent",
         fromAgent: params.fromAgentHint || "coordinator",
@@ -917,23 +987,37 @@ export function classifyPromptOrigin(params: {
   if (/\[Message\]\s+timestamp=/i.test(combined)) {
     const senderMatch = /sender=([a-zA-Z0-9._:/-]+)/.exec(combined);
     const rawSender = senderMatch?.[1] || params.fromAgentHint || "agent";
+    const resolvedFrom = params.fromAgentHint || rawSender;
     if (
       /^system$/i.test(rawSender) &&
-      !/\[swarm\]/i.test(combined) &&
+      !/\[(?:swarm|board)\]/i.test(combined) &&
       !/board/i.test(combined) &&
       !/subagent/i.test(combined)
     ) {
       return { origin: "system" };
     }
+    const isSwarmOrSubagentMsg =
+      Boolean(params.isSubagent) ||
+      /\[(?:swarm|board)\]/i.test(combined) ||
+      /task-\d+/i.test(rawSender) ||
+      resolvedFrom !== rawSender ||
+      /^coordinator$/i.test(resolvedFrom);
+    const subLabel = isSwarmOrSubagentMsg
+      ? hintLabel ??
+        (resolvedFrom !== "coordinator" && resolvedFrom !== "system"
+          ? normalizeSubagentLabel(resolvedFrom)
+          : undefined)
+      : undefined;
     return {
-      origin: "agent",
+      origin: isSwarmOrSubagentMsg ? "subagent" : "agent",
+      ...(subLabel ? { subagentLabel: subLabel } : {}),
       interAgent: {
-        channel: /\[swarm\]/i.test(combined)
+        channel: /\[(?:swarm|board)\]/i.test(combined)
           ? "swarm"
-          : /task-\d+/i.test(rawSender)
+          : isSwarmOrSubagentMsg
             ? "subagent"
             : "peer",
-        fromAgent: params.fromAgentHint || rawSender,
+        fromAgent: resolvedFrom,
         toAgent: target,
         summary,
       },
@@ -948,9 +1032,10 @@ export function classifyPromptOrigin(params: {
     /^\s*Read\s+\/Users\/[^/\s]+\/[^\n]*brief\.md\s+in\s+full\b/i.test(params.text)
   ) {
     return {
-      origin: "agent",
+      origin: params.isSubagent ? "subagent" : "agent",
+      ...(params.isSubagent && hintLabel ? { subagentLabel: hintLabel } : {}),
       interAgent: {
-        channel: "peer",
+        channel: params.isSubagent ? "subagent" : "peer",
         fromAgent: params.fromAgentHint || extractLabNameFromText(combined) || "agent",
         toAgent: target,
         summary,
@@ -958,12 +1043,17 @@ export function classifyPromptOrigin(params: {
     };
   }
 
-  // 11. ANY prompt delivered inside a subagent / worker session (not only the first turn!)
+  // 11. ANY prompt delivered inside a subagent / swarm-worker session (turns 1, 2, ..., slash commands, or <USER_REQUEST>)
   if (params.isSubagent) {
+    const subLabel =
+      hintLabel ??
+      extractSwarmRoleFromText(combined) ??
+      normalizeSubagentLabel(params.toAgentHint);
     return {
-      origin: "agent",
+      origin: "subagent",
+      ...(subLabel ? { subagentLabel: subLabel } : {}),
       interAgent: {
-        channel: "subagent",
+        channel: params.fromAgentHint === "coordinator" ? "swarm" : "subagent",
         fromAgent: params.fromAgentHint || params.provider,
         toAgent: params.toAgentHint || "subagent",
         summary,
@@ -971,7 +1061,22 @@ export function classifyPromptOrigin(params: {
     };
   }
 
-  // 12. Headless `codex_exec` / non-interactive agent-launched sessions
+  // 12. Bare auto-injected slash-command skill payload immediately following `swarm_wait` (e.g. `/write-swift` after `swarm_wait`)
+  if (params.afterSwarmWait && isBareSkillSlashInjection(params.text, params.rawText)) {
+    const subLabel = hintLabel ?? "swarm";
+    return {
+      origin: "subagent",
+      subagentLabel: subLabel,
+      interAgent: {
+        channel: "swarm",
+        fromAgent: "swarm",
+        toAgent: target,
+        summary,
+      },
+    };
+  }
+
+  // 13. Headless `codex_exec` / non-interactive agent-launched sessions
   if (params.isHeadlessExec) {
     return {
       origin: "agent",
@@ -984,15 +1089,17 @@ export function classifyPromptOrigin(params: {
     };
   }
 
-  // 13. Explicit peer/subagent orchestration tool mentions without explicit human request
+  // 14. Explicit peer/subagent orchestration tool mentions without explicit human request
   if (
     !params.hasExplicitHumanRequest &&
     /\b(?:post_message|send_message|invoke_subagent)\b/.test(combined)
   ) {
+    const isSub = /\binvoke_subagent\b/.test(combined);
     return {
-      origin: "agent",
+      origin: isSub ? "subagent" : "agent",
+      ...(isSub && hintLabel ? { subagentLabel: hintLabel } : {}),
       interAgent: {
-        channel: /\binvoke_subagent\b/.test(combined) ? "subagent" : "peer",
+        channel: isSub ? "subagent" : "peer",
         fromAgent: params.fromAgentHint || "agent",
         toAgent: target,
         summary,
@@ -1000,7 +1107,7 @@ export function classifyPromptOrigin(params: {
     };
   }
 
-  // 14. Pure <SYSTEM_MESSAGE> or isMeta record without explicit human request
+  // 15. Pure <SYSTEM_MESSAGE> or isMeta record without explicit human request
   if (
     params.isSystemMeta ||
     (!params.hasExplicitHumanRequest &&

@@ -172,6 +172,9 @@ function redactTraceItemWithCompiled(
   if (item.subagentId !== undefined) {
     next.subagentId = redactTextWithCompiled(item.subagentId, customRe);
   }
+  if (item.subagentLabel !== undefined) {
+    next.subagentLabel = redactTextWithCompiled(item.subagentLabel, customRe);
+  }
   if (item.tool !== undefined) {
     next.tool = redactToolWithCompiled(item.tool, customRe);
   }
@@ -300,6 +303,9 @@ export function redactTimelineResponse(
       };
       if (ev.model !== undefined) {
         next.model = redactTextWithCompiled(ev.model, customRe);
+      }
+      if (ev.subagentLabel !== undefined) {
+        next.subagentLabel = redactTextWithCompiled(ev.subagentLabel, customRe);
       }
       if (ev.interAgent !== undefined) {
         next.interAgent = redactInterAgentWithCompiled(ev.interAgent, customRe);

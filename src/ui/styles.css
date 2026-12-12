@@ -69,6 +69,7 @@
   --surface: #11151C;
   --surface-elevated: #171C26;
   --surface-band: rgba(255, 255, 255, 0.034);
+  --surface-subagent: rgba(78, 159, 134, 0.088);
   --surface-interagent: rgba(102, 136, 189, 0.078);
   --surface-system: rgba(255, 255, 255, 0.018);
   --surface-well: rgba(255, 255, 255, 0.038);
@@ -93,6 +94,10 @@
 
   --trace-rule: rgba(255, 255, 255, 0.16);
   --reply-rule: rgba(255, 255, 255, 0.10);
+  --subagent-spine: rgba(78, 184, 154, 0.72);
+  --subagent-ink: #6FE0BE;
+  --subagent-pill-bg: rgba(78, 159, 134, 0.20);
+  --subagent-pill-border: rgba(111, 224, 190, 0.34);
   --interagent-spine: rgba(128, 162, 214, 0.62);
   --interagent-ink: #A5C3EC;
   --interagent-pill-bg: rgba(128, 162, 214, 0.14);
@@ -138,6 +143,7 @@
   --surface: #FFFFFF;
   --surface-elevated: #FFFFFF;
   --surface-band: rgba(19, 25, 32, 0.032);
+  --surface-subagent: rgba(43, 87, 74, 0.062);
   --surface-interagent: rgba(45, 90, 152, 0.058);
   --surface-system: rgba(19, 25, 32, 0.024);
   --surface-well: rgba(19, 25, 32, 0.044);
@@ -162,6 +168,10 @@
 
   --trace-rule: rgba(19, 25, 32, 0.16);
   --reply-rule: rgba(19, 25, 32, 0.10);
+  --subagent-spine: rgba(34, 112, 90, 0.65);
+  --subagent-ink: #1A5C48;
+  --subagent-pill-bg: rgba(43, 87, 74, 0.12);
+  --subagent-pill-border: rgba(43, 87, 74, 0.28);
   --interagent-spine: rgba(45, 90, 152, 0.56);
   --interagent-ink: #274D82;
   --interagent-pill-bg: rgba(45, 90, 152, 0.11);
@@ -206,6 +216,10 @@ html.glass-mode:not([data-theme="light"]) {
   --active-tint: rgba(255, 255, 255, 0.13);
   --selected-tint: rgba(255, 255, 255, 0.10);
   --surface-band: rgba(255, 255, 255, 0.045);
+  --surface-subagent: rgba(78, 159, 134, 0.12);
+  --subagent-ink: #84EDD0;
+  --subagent-pill-bg: rgba(78, 159, 134, 0.25);
+  --subagent-pill-border: rgba(132, 237, 208, 0.38);
   --float-shadow: 0 0 0 1px rgba(255, 255, 255, 0.13), 0 14px 36px rgba(0, 0, 0, 0.52);
   --card-lift-shadow: 0 10px 28px rgba(0, 0, 0, 0.30);
 }
@@ -2191,7 +2205,7 @@ html.glass-mode:not(.native-glass)[data-theme="light"] {
 }
 
 /* ==========================================================================
-   3-Way Attribution Bands (Human vs Inter-Agent vs System) & Assistant Replies
+   4-Way Attribution Bands (Human vs Subagent vs Inter-Agent vs System)
    ========================================================================== */
 
 .prompt-block {
@@ -2208,6 +2222,13 @@ html.glass-mode:not(.native-glass)[data-theme="light"] {
   border-left: 2.5px solid var(--tf-red);
   border-radius: 0 var(--radius-control) var(--radius-control) 0;
   background-color: var(--surface-band);
+  box-shadow: var(--card-top-sheen);
+}
+
+.prompt-block.is-subagent-prompt {
+  border: 1px solid var(--subagent-pill-border);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-subagent);
   box-shadow: var(--card-top-sheen);
 }
 
@@ -2244,6 +2265,23 @@ html.glass-mode:not(.native-glass)[data-theme="light"] {
 .origin-label-human {
   color: var(--tf-red);
   background-color: var(--human-pill-bg);
+}
+
+.origin-label-subagent {
+  color: var(--subagent-ink);
+  background-color: var(--subagent-pill-bg);
+  border: 1px solid var(--subagent-pill-border);
+  font-weight: 600;
+}
+
+.origin-role-sep {
+  opacity: 0.55;
+}
+
+.origin-role-name {
+  text-transform: none;
+  letter-spacing: 0.02em;
+  font-weight: 500;
 }
 
 .origin-label-agent {
@@ -2317,6 +2355,7 @@ html.glass-mode:not(.native-glass)[data-theme="light"] {
   overflow-wrap: anywhere;
 }
 
+.prompt-block.is-subagent-prompt .prompt-text,
 .prompt-block.is-agent-prompt .prompt-text {
   color: var(--ink-secondary);
 }
@@ -3113,6 +3152,18 @@ html.glass-mode:not(.native-glass)[data-theme="light"] {
 
 .tl-card-human-prompt.is-pinned {
   border-left: 2.5px solid var(--tf-red);
+}
+
+/* Full-width Subagent Prompt Band on Timeline */
+.tl-card-subagent-prompt {
+  background-color: var(--surface-subagent);
+  border: 1px solid var(--subagent-pill-border);
+  border-radius: var(--radius-control);
+  box-shadow: var(--card-top-sheen);
+}
+
+.tl-card-subagent-prompt.is-expanded {
+  background-color: var(--surface-elevated);
 }
 
 /* Full-width Inter-Agent / Agent Prompt Dispatch Band */

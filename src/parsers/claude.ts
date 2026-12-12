@@ -492,6 +492,7 @@ function applyClaudeLines(
             rawText: `<system-reminder>${remText}</system-reminder>`,
             provider: "claude",
             isSubagent: isSub,
+            subagentLabel: effectiveSubagentId,
             isFirstUserPrompt: false,
             toAgentHint: effectiveSubagentId,
             originKindHint,
@@ -507,6 +508,7 @@ function applyClaudeLines(
           if (timestamp) remItem.timestamp = timestamp;
           if (timestampMs !== undefined) remItem.timestampMs = timestampMs;
           if (effectiveSubagentId) remItem.subagentId = effectiveSubagentId;
+          if (classifiedRem.subagentLabel) remItem.subagentLabel = classifiedRem.subagentLabel;
           if (classifiedRem.interAgent) remItem.interAgent = classifiedRem.interAgent;
           pushNew(remItem);
         }
@@ -528,6 +530,7 @@ function applyClaudeLines(
           rawText: rawPiece,
           provider: "claude",
           isSubagent: isSub,
+          subagentLabel: effectiveSubagentId,
           isFirstUserPrompt: isFirst,
           toAgentHint: effectiveSubagentId,
           originKindHint,
@@ -552,6 +555,7 @@ function applyClaudeLines(
         if (timestamp) item.timestamp = timestamp;
         if (timestampMs !== undefined) item.timestampMs = timestampMs;
         if (effectiveSubagentId) item.subagentId = effectiveSubagentId;
+        if (classified.subagentLabel) item.subagentLabel = classified.subagentLabel;
         if (classified.interAgent) item.interAgent = classified.interAgent;
         pushNew(item);
       };

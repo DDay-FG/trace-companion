@@ -393,6 +393,28 @@ export function InterAgentIcon({ size = 12, className }: IconProps) {
   );
 }
 
+export function SubagentIcon({ size = 11, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <circle cx="4" cy="4" r="1.85" />
+      <circle cx="12" cy="12" r="1.85" />
+      <path d="M4 5.85v3.15a3 3 0 0 0 3 3h3.15" />
+      <polyline points="8.5 10.25 10.25 12 8.5 13.75" />
+    </svg>
+  );
+}
+
 export function CloseIcon({ size = 13, className }: IconProps) {
   return (
     <svg

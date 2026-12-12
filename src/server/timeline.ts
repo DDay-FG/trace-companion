@@ -216,13 +216,16 @@ export function buildTimeline(details: SessionDetail[]): TimelineResponse {
         activeThinking = null;
         const origin = item.origin ?? "human";
         const kind =
-          origin === "agent"
-            ? "agent-prompt"
-            : origin === "system"
-              ? item.interAgent
-                ? "inter-agent"
-                : "agent-prompt"
-              : "human-prompt";
+          origin === "subagent"
+            ? "subagent-prompt"
+            : origin === "agent"
+              ? "agent-prompt"
+              : origin === "system"
+                ? item.interAgent
+                  ? "inter-agent"
+                  : "agent-prompt"
+                : "human-prompt";
+        const subagentLabel = item.subagentLabel ?? (origin === "subagent" ? item.subagentId : undefined);
         const event: TimelineEvent = {
           id: eventId,
           sessionId: s.id,
@@ -235,6 +238,7 @@ export function buildTimeline(details: SessionDetail[]): TimelineResponse {
           text: item.text,
           charCount: item.charCount,
           origin,
+          ...(subagentLabel ? { subagentLabel } : {}),
           ...(item.interAgent ? { interAgent: item.interAgent } : {}),
         };
         sortable.push({ event, laneIdx, itemIdx });
@@ -263,7 +267,25 @@ export function buildTimeline(details: SessionDetail[]): TimelineResponse {
 
       if (item.kind === "system") {
         activeThinking = null;
-        if (item.interAgent) {
+        if (item.origin === "subagent") {
+          const subagentLabel = item.subagentLabel ?? item.subagentId;
+          const event: TimelineEvent = {
+            id: eventId,
+            sessionId: s.id,
+            provider: s.provider,
+            sessionTitle: s.title,
+            ...(model ? { model } : {}),
+            kind: "subagent-prompt",
+            ...(item.timestamp ? { timestamp: item.timestamp } : {}),
+            timestampMs: tsMs,
+            text: item.text,
+            charCount: item.charCount,
+            origin: "subagent",
+            ...(subagentLabel ? { subagentLabel } : {}),
+            ...(item.interAgent ? { interAgent: item.interAgent } : {}),
+          };
+          sortable.push({ event, laneIdx, itemIdx });
+        } else if (item.interAgent) {
           const event: TimelineEvent = {
             id: eventId,
             sessionId: s.id,

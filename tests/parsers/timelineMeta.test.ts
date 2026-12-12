@@ -77,7 +77,8 @@ describe("Phase 3 prompt origin, inter-agent classification, timestampMs, and ti
       provider: "agy",
       isFirstUserPrompt: true,
     });
-    expect(swarmPrompt.origin).toBe("agent");
+    expect(swarmPrompt.origin).toBe("subagent");
+    expect(swarmPrompt.subagentLabel).toBe("parsers");
     expect(swarmPrompt.interAgent?.channel).toBe("swarm");
     expect(swarmPrompt.interAgent?.fromAgent).toBe("coordinator");
     expect(swarmPrompt.interAgent?.toAgent).toBe("parsers");
@@ -89,10 +90,19 @@ describe("Phase 3 prompt origin, inter-agent classification, timestampMs, and ti
       isFirstUserPrompt: true,
       toAgentHint: "agent-ui-audit",
     });
-    expect(subagentPrompt.origin).toBe("agent");
+    expect(subagentPrompt.origin).toBe("subagent");
+    expect(subagentPrompt.subagentLabel).toBe("agent-ui-audit");
     expect(subagentPrompt.interAgent?.channel).toBe("subagent");
     expect(subagentPrompt.interAgent?.fromAgent).toBe("claude");
     expect(subagentPrompt.interAgent?.toAgent).toBe("agent-ui-audit");
+
+    const planDgmBrief = classifyPromptOrigin({
+      text: "/plan dgm\nYou were started by another agent to review architecture.",
+      provider: "agy",
+      isFirstUserPrompt: true,
+    });
+    expect(planDgmBrief.origin).toBe("agent");
+    expect(planDgmBrief.interAgent?.channel).toBe("teamup");
 
     const sysNotice = classifyPromptOrigin({
       text: "Memory refreshed",
@@ -303,10 +313,11 @@ describe("Phase 3 prompt origin, inter-agent classification, timestampMs, and ti
       }
     }
 
-    // Subagent's first user prompt is classified as agent/subagent
+    // Subagent's first user prompt is classified as subagent
     const subDetail = (await readSession(detail.subagents[0]!.id, { roots }))!;
     const subPrompt = subDetail.items.find((i) => i.kind === "user")!;
-    expect(subPrompt.origin).toBe("agent");
+    expect(subPrompt.origin).toBe("subagent");
+    expect(subPrompt.subagentLabel).toBe("agent-helper");
     expect(subPrompt.interAgent?.channel).toBe("subagent");
 
     // Grok items all get monotonic interpolated timestampMs
@@ -329,6 +340,8 @@ describe("Phase 3 prompt origin, inter-agent classification, timestampMs, and ti
       kind: "tool",
       text: "teamup ask codex for alice on dev-box-01",
       charCount: 40,
+      origin: "subagent",
+      subagentLabel: "acme-alice-worker",
       interAgent: {
         channel: "teamup",
         fromAgent: "alice-claude",
@@ -373,6 +386,7 @@ describe("Phase 3 prompt origin, inter-agent classification, timestampMs, and ti
           timestampMs: 1796004000000,
           text: thinkingText,
           charCount: thinkingText.length,
+          subagentLabel: "nebula-alice-worker",
           signals: detectSignals(thinkingText),
           interAgent: {
             channel: "teamup",

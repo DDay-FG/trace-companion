@@ -34,6 +34,7 @@ import {
   LockIcon,
   MinusIcon,
   PlusIcon,
+  SubagentIcon,
 } from "../icons.tsx";
 import {
   detectLabFromName,
@@ -218,11 +219,15 @@ function TimelineCard({
   }, [signals]);
 
   const isHumanPrompt = event.kind === "human-prompt";
+  const isSubagentPrompt =
+    event.kind === "subagent-prompt" || event.origin === "subagent";
   const isSystemPrompt =
+    !isSubagentPrompt &&
     event.kind === "agent-prompt" &&
     event.origin === "system" &&
     !event.interAgent;
   const isAgentOrInter =
+    !isSubagentPrompt &&
     !isSystemPrompt &&
     (event.kind === "agent-prompt" || event.kind === "inter-agent");
   const isThinking = event.kind === "thinking";
@@ -234,6 +239,9 @@ function TimelineCard({
   const toAgent = event.interAgent?.toAgent ?? formatProviderTag(event.provider);
   const fromLab = detectLabFromName(fromAgent);
   const toLab = detectLabFromName(toAgent) ?? event.provider;
+  const subagentRole = isSubagentPrompt
+    ? event.subagentLabel || workerName
+    : undefined;
 
   const handleCardKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -259,15 +267,49 @@ function TimelineCard({
         <div className="tl-card-head-left">
           {isHumanPrompt ? (
             <>
-              <span className="origin-label origin-label-human">YOU</span>
+              <span className="origin-label origin-label-human" data-origin="human">YOU</span>
               <ArrowRightIcon size={10} className="route-arrow" />
               <span className="lab-tag" data-lab={event.provider}>
                 {formatProviderTag(event.provider)}
               </span>
             </>
+          ) : isSubagentPrompt ? (
+            <>
+              <span className="origin-label origin-label-subagent" data-origin="subagent">
+                <SubagentIcon size={11} />
+                <span>SUBAGENT</span>
+                {subagentRole && (
+                  <>
+                    <span className="origin-role-sep" aria-hidden="true">·</span>
+                    <span className="origin-role-name">{subagentRole}</span>
+                  </>
+                )}
+              </span>
+              {fromAgent ? (
+                <span className="agent-route">
+                  <span className="lab-tag" data-lab={fromLab ?? undefined}>
+                    {fromAgent.toUpperCase()}
+                  </span>
+                  <ArrowRightIcon size={10} className="route-arrow" />
+                  <span className="lab-tag" data-lab={toLab}>
+                    {toAgent.toUpperCase()}
+                  </span>
+                </span>
+              ) : (
+                <span className="lab-tag" data-lab={event.provider}>
+                  {formatProviderTag(event.provider)}
+                </span>
+              )}
+              {event.interAgent?.channel && (
+                <>
+                  <span className="meta-middot" aria-hidden="true">·</span>
+                  <span className="channel-tag">{event.interAgent.channel}</span>
+                </>
+              )}
+            </>
           ) : isSystemPrompt ? (
             <>
-              <span className="origin-label origin-label-system">System</span>
+              <span className="origin-label origin-label-system" data-origin="system">System</span>
               <ArrowRightIcon size={10} className="route-arrow" />
               <span className="lab-tag" data-lab={event.provider}>
                 {formatProviderTag(event.provider)}
@@ -275,7 +317,7 @@ function TimelineCard({
             </>
           ) : isAgentOrInter ? (
             <>
-              <span className="origin-label origin-label-agent">
+              <span className="origin-label origin-label-agent" data-origin="agent">
                 <InterAgentIcon size={11} />
                 <span>
                   {event.kind === "inter-agent" ? "Inter-agent" : "Agent prompt"}
@@ -680,6 +722,7 @@ export function TimelineView({
       return raw.filter(
         (e) =>
           e.kind === "human-prompt" ||
+          e.kind === "subagent-prompt" ||
           e.kind === "agent-prompt" ||
           e.kind === "inter-agent"
       );
@@ -1370,6 +1413,7 @@ export function TimelineView({
                         const ev = row.event;
                         const isFullSpan =
                           ev.kind === "human-prompt" ||
+                          ev.kind === "subagent-prompt" ||
                           ev.kind === "agent-prompt" ||
                           ev.kind === "inter-agent";
                         const laneIdx = laneIndexMap.get(ev.sessionId) ?? 0;

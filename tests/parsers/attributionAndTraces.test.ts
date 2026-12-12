@@ -168,22 +168,24 @@ describe("Inter-agent attribution and transparent reasoning traces", () => {
       "Run the audit across modules.",
     ]);
 
-    // Teammate message is unwrapped and attributed to researcher
+    // Teammate message is unwrapped and attributed as subagent (researcher)
     const teammate = detail.items.find((i) => i.text.includes("Found 2 broken assertions"));
     expect(teammate).toBeDefined();
-    expect(teammate!.origin).toBe("agent");
+    expect(teammate!.origin).toBe("subagent");
+    expect(teammate!.subagentLabel).toBe("researcher");
     expect(teammate!.interAgent?.fromAgent).toBe("researcher");
 
-    // Task notification is attributed as agent/subagent
+    // Task notification is attributed as subagent
     const taskNotif = detail.items.find((i) => i.text.includes("Worker finished check"));
     expect(taskNotif).toBeDefined();
-    expect(taskNotif!.origin).toBe("agent");
+    expect(taskNotif!.origin).toBe("subagent");
+    expect(taskNotif!.subagentLabel).toBe("task:bg-42");
     expect(taskNotif!.interAgent?.fromAgent).toBe("task:bg-42");
 
-    // isMeta SubagentHandback with "do not show to human" is NEVER hidden and is attributed as agent
+    // isMeta SubagentHandback with "do not show to human" is NEVER hidden and is attributed as subagent
     const handback = detail.items.find((i) => i.text.includes("SubagentHandback"));
     expect(handback).toBeDefined();
-    expect(handback!.origin).toBe("agent");
+    expect(handback!.origin).toBe("subagent");
     expect(handback!.interAgent?.channel).toBe("subagent");
 
     // Compaction summary is system, NOT human
@@ -200,13 +202,14 @@ describe("Inter-agent attribution and transparent reasoning traces", () => {
     expect(detail.summary.thinkingCount).toBe(1);
     expect(detail.summary.thinkingChars).toBe("Actual visible reasoning block.".length);
 
-    // Every single turn inside the subagent (turns 1, 2, AND 3) is agent-origin, never human
+    // Every single turn inside the subagent (turns 1, 2, AND 3) is subagent-origin, never human
     expect(detail.subagents.length).toBe(1);
     const subDetail = (await readSession(detail.subagents[0]!.id, { roots }))!;
     const subUsers = subDetail.items.filter((i) => i.kind === "user");
     expect(subUsers.length).toBe(3);
     for (const u of subUsers) {
-      expect(u.origin).toBe("agent");
+      expect(u.origin).toBe("subagent");
+      expect(u.subagentLabel).toBe("agent-workerA");
       expect(u.interAgent?.channel).toBe("subagent");
     }
   });
@@ -398,14 +401,15 @@ describe("Inter-agent attribution and transparent reasoning traces", () => {
     expect(thinking[1]!.text).toContain("Legacy agent_reasoning");
     expect(parentDetail.summary.thinkingCount).toBe(1);
 
-    // Child preserves L0 meta, marks post-fork message as agent, and shows encrypted payload notice
+    // Child preserves L0 meta, marks post-fork message as subagent, and shows encrypted payload notice
     const childDetail = (await readSession(parentDetail.subagents[0]!.id, { roots }))!;
     expect(childDetail.summary.agentName).toBe("Mendel (desktop)");
     expect(childDetail.summary.parentSessionId).toBe(parentSummary.id);
 
     const agentMsg = childDetail.items.find((i) => i.text.includes("Message Type: NEW_TASK"));
     expect(agentMsg).toBeDefined();
-    expect(agentMsg!.origin).toBe("agent");
+    expect(agentMsg!.origin).toBe("subagent");
+    expect(agentMsg!.subagentLabel).toBe("Mendel (desktop)");
     expect(agentMsg!.interAgent?.fromAgent).toBe("/root");
     expect(agentMsg!.text).toContain("Encrypted inter-agent payload withheld");
 
@@ -413,7 +417,8 @@ describe("Inter-agent attribution and transparent reasoning traces", () => {
       i.text.includes("Follow-up task from coordinator"),
     );
     expect(postForkPrompt).toBeDefined();
-    expect(postForkPrompt!.origin).toBe("agent");
+    expect(postForkPrompt!.origin).toBe("subagent");
+    expect(postForkPrompt!.subagentLabel).toBe("Mendel (desktop)");
 
     // Headless codex_exec prompt is agent-origin, never human
     const execSummary = topLevel.find((s) => s.filePath.includes("exec-003"))!;
@@ -494,12 +499,13 @@ describe("Inter-agent attribution and transparent reasoning traces", () => {
     const coord = agySessions.find((s) => s.filePath.includes(coordId))!;
     const coordDetail = (await readSession(coord.id, { roots }))!;
 
-    // Coordinator's SYSTEM_MESSAGE from worker UUID is surfaced & resolved to "reviewer"
+    // Coordinator's SYSTEM_MESSAGE from worker UUID is surfaced & resolved to "reviewer" as subagent
     const sysInter = coordDetail.items.find((i) =>
       i.text.includes("Worker finished audit"),
     );
     expect(sysInter).toBeDefined();
-    expect(sysInter!.origin).toBe("agent");
+    expect(sysInter!.origin).toBe("subagent");
+    expect(sysInter!.subagentLabel).toBe("reviewer");
     expect(sysInter!.interAgent?.fromAgent).toBe("reviewer");
 
     // Alternative `thought` field on PLANNER_RESPONSE is captured
@@ -512,13 +518,21 @@ describe("Inter-agent attribution and transparent reasoning traces", () => {
     const workerPrompts = workerDetail.items.filter((i) => i.kind === "user");
     expect(workerPrompts.length).toBe(2);
     for (const wp of workerPrompts) {
-      expect(wp.origin).toBe("agent");
+      expect(wp.origin).toBe("subagent");
+      expect(wp.subagentLabel).toBe("reviewer");
     }
 
-    // Timeline preserves opaqueReason, never turns system prompts into human-prompt, and redacts safely
+    // Timeline preserves subagent-prompt kind + subagentLabel, opaqueReason, and never turns system prompts into human-prompt
     const claudeSess = (await listSessions({ roots, provider: "claude" }))[0]!;
     const claudeDetail = (await readSession(claudeSess.id, { roots }))!;
     const timeline = buildTimeline([claudeDetail, coordDetail]);
+    const subagentTimelineEv = timeline.events.find((e) =>
+      e.text.includes("Worker finished audit"),
+    );
+    expect(subagentTimelineEv).toBeDefined();
+    expect(subagentTimelineEv!.kind).toBe("subagent-prompt");
+    expect(subagentTimelineEv!.origin).toBe("subagent");
+    expect(subagentTimelineEv!.subagentLabel).toBe("reviewer");
     const compactionEv = timeline.events.find((e) =>
       e.text.includes("This session is being continued"),
     );
@@ -571,5 +585,210 @@ describe("Inter-agent attribution and transparent reasoning traces", () => {
 
     const teamupSessions = await listSessions({ roots, provider: "teamup" });
     expect(teamupSessions.some((s) => s.title.includes("nestedCheck"))).toBe(true);
+  });
+
+  test("Antigravity regression: swarm_wait + /write-swift slash injection, unlinked invoke_subagent children, [board] preamble stripping, and real Darrell human prompts", async () => {
+    const coordUuid = "aaaa1111-1111-4111-8111-111111111111";
+    const unlinkedChildUuid = "bbbb2222-2222-4222-8222-222222222222";
+    const swarmWorkerUuid = "cccc3333-3333-4333-8333-333333333333";
+
+    // 1. Coordinator session reproducing exact d871f9c2 swarm_wait -> 05:36:04 /write-swift sequence
+    //    plus real human prompts (/swarm ..., plain prompt, /darrell-target-dossier ...) and outer SYSTEM_MESSAGE preamble
+    writeJsonl(
+      path.join(
+        roots.agyDir!,
+        coordUuid,
+        ".system_generated",
+        "logs",
+        "transcript_full.jsonl",
+      ),
+      [
+        {
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-11-30T12:25:00Z",
+          content:
+            "<USER_REQUEST>\n/swarm I need a swarm to ship the Swift refactor.\n</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-11-30T12:28:00Z",
+          content:
+            "<USER_REQUEST>\nUpdate the toolbar badge and check the dark mode border.\n</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-11-30T12:32:02Z",
+          model: "gemini-neon-test",
+          tool_calls: [
+            {
+              name: "swarm",
+              args: { action: "add", name: "swift-worker", brief: "Audit Swift code" },
+            },
+          ],
+        },
+        {
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-11-30T12:33:17Z",
+          model: "gemini-neon-test",
+          tool_calls: [
+            {
+              name: "swarm_wait",
+              args: { since: 37, mentions_only: true },
+            },
+          ],
+        },
+        {
+          step_index: 4,
+          type: "GENERIC",
+          created_at: "2026-11-30T12:33:24Z",
+          content:
+            "Waiting for a message that calls on you by name, or on @all posted after #37.",
+        },
+        {
+          step_index: 5,
+          type: "USER_INPUT",
+          created_at: "2026-11-30T12:36:04Z",
+          content:
+            "<USER_REQUEST>\n/write-swift\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-30T05:36:04-07:00.\n\nThe user has mentioned some items in the form @[ITEM].\n/write-swift is a [Slash Command]:\n<SKILL>The user has explicitly invoked the (write-swift) skill.</SKILL>\n</ADDITIONAL_METADATA>",
+        },
+        {
+          step_index: 6,
+          type: "SYSTEM_MESSAGE",
+          created_at: "2026-11-30T12:36:10Z",
+          content:
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user, which contains important context:\n<SYSTEM_MESSAGE>\n[board] #38 @coordinator [done] swift-worker finished audit.\n</SYSTEM_MESSAGE>",
+        },
+        {
+          step_index: 7,
+          type: "USER_INPUT",
+          created_at: "2026-11-30T12:37:00Z",
+          content:
+            "<USER_REQUEST>\n/darrell-target-dossier check this investor profile.\n</USER_REQUEST>",
+        },
+      ],
+    );
+
+    // 2. Unlinked invoke_subagent child brain (NOT in members.json, parent never printed conversationId)
+    //    Opens with SYSTEM_MESSAGE sender=<coordUuid> before any USER_INPUT
+    writeJsonl(
+      path.join(
+        roots.agyDir!,
+        unlinkedChildUuid,
+        ".system_generated",
+        "logs",
+        "transcript_full.jsonl",
+      ),
+      [
+        {
+          step_index: 0,
+          type: "SYSTEM_MESSAGE",
+          created_at: "2026-11-30T12:32:10Z",
+          content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user:\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T12:32:10Z sender=${coordUuid} priority=MESSAGE_PRIORITY_HIGH content=Inspect Package.swift and report compiler flags.\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-11-30T12:32:20Z",
+          content:
+            "<USER_REQUEST>\n/write-swift\n</USER_REQUEST>\n<ADDITIONAL_METADATA>/write-swift is a [Slash Command]:</ADDITIONAL_METADATA>",
+        },
+      ],
+    );
+
+    // 3. Standalone swarm worker transcript with <swarm_worker> / assignment header (even without members.json)
+    writeJsonl(
+      path.join(
+        roots.agyDir!,
+        swarmWorkerUuid,
+        ".system_generated",
+        "logs",
+        "transcript_full.jsonl",
+      ),
+      [
+        {
+          step_index: 0,
+          type: "SYSTEM_MESSAGE",
+          created_at: "2026-11-30T12:32:05Z",
+          content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user:\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T12:32:05Z sender=${coordUuid} priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #2 for @swift-worker): Audit Swift code.\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: "2026-11-30T12:33:00Z",
+          content: "<USER_REQUEST>\n/write-swift\n</USER_REQUEST>",
+        },
+      ],
+    );
+
+    // Top-level listSessions hides both unlinked child brains (auto-detected via header sender=<coordUuid>)
+    const topLevel = await listSessions({ roots, provider: "agy" });
+    expect(topLevel.some((s) => s.filePath.includes(coordUuid))).toBe(true);
+    expect(topLevel.some((s) => s.filePath.includes(unlinkedChildUuid))).toBe(false);
+    expect(topLevel.some((s) => s.filePath.includes(swarmWorkerUuid))).toBe(false);
+
+    const coordSess = topLevel.find((s) => s.filePath.includes(coordUuid))!;
+    const coordDetail = (await readSession(coordSess.id, { roots }))!;
+
+    // Coordinator attaches both header-detected child brains under subagents
+    expect(coordDetail.subagents.length).toBe(2);
+
+    // Exact 05:36:04 /write-swift turn after swarm_wait MUST be subagent (NEVER human!)
+    const slashTurn = coordDetail.items.find((i) => i.text === "/write-swift");
+    expect(slashTurn).toBeDefined();
+    expect(slashTurn!.origin).toBe("subagent");
+    expect(slashTurn!.origin).not.toBe("human");
+    expect(slashTurn!.subagentLabel).toBe("swarm");
+
+    // [board] SYSTEM_MESSAGE strips Antigravity's outer preamble and classifies as subagent (NEVER human)
+    const boardMsg = coordDetail.items.find((i) => i.text.includes("[board] #38"));
+    expect(boardMsg).toBeDefined();
+    expect(boardMsg!.text.startsWith("[board] #38")).toBe(true);
+    expect(boardMsg!.text).not.toContain("not actually sent by the user");
+    expect(boardMsg!.origin).toBe("subagent");
+
+    // Real Darrell prompts in coordinator session remain accurately attributed as human ("YOU")
+    const realHumanPrompts = coordDetail.items.filter(
+      (i) => i.kind === "user" && i.origin === "human",
+    );
+    expect(realHumanPrompts.map((i) => i.text)).toEqual([
+      "/swarm I need a swarm to ship the Swift refactor.",
+      "Update the toolbar badge and check the dark mode border.",
+      "/darrell-target-dossier check this investor profile.",
+    ]);
+
+    // Unlinked invoke_subagent child has ZERO human prompts and strips outer preamble cleanly
+    const unlinkedSub = coordDetail.subagents.find((s) =>
+      s.filePath.includes(unlinkedChildUuid),
+    )!;
+    const unlinkedDetail = (await readSession(unlinkedSub.id, { roots }))!;
+    expect(
+      unlinkedDetail.items.filter((i) => i.origin === "human"),
+    ).toHaveLength(0);
+    const unlinkedMsg = unlinkedDetail.items.find((i) =>
+      i.text.includes("Inspect Package.swift"),
+    );
+    expect(unlinkedMsg).toBeDefined();
+    expect(unlinkedMsg!.text).not.toContain("not actually sent by the user");
+    expect(unlinkedMsg!.origin).toBe("subagent");
+    const unlinkedSlash = unlinkedDetail.items.find((i) => i.text === "/write-swift");
+    expect(unlinkedSlash).toBeDefined();
+    expect(unlinkedSlash!.origin).toBe("subagent");
+
+    // Swarm worker preserves role label ("swift-worker") and has ZERO human prompts
+    const workerSub = coordDetail.subagents.find((s) =>
+      s.filePath.includes(swarmWorkerUuid),
+    )!;
+    const workerDetail = (await readSession(workerSub.id, { roots }))!;
+    expect(
+      workerDetail.items.filter((i) => i.origin === "human"),
+    ).toHaveLength(0);
+    const workerSlash = workerDetail.items.find((i) => i.text === "/write-swift");
+    expect(workerSlash).toBeDefined();
+    expect(workerSlash!.origin).toBe("subagent");
+    expect(workerSlash!.subagentLabel).toBe("swift-worker");
   });
 });

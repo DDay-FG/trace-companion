@@ -595,6 +595,9 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
       text,
       provider: "codex",
       isSubagent: treatAsSubagentPrompt,
+      subagentLabel: treatAsSubagentPrompt
+        ? state.agentName || state.agentNickname || state.agentRole
+        : undefined,
       isFirstUserPrompt: isFirst,
       isHeadlessExec: state.isHeadlessExec && !isInheritedForkHistory,
       fromAgentHint: treatAsSubagentPrompt ? "codex" : undefined,
@@ -610,6 +613,7 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
     };
     if (timestamp) item.timestamp = timestamp;
     if (timestampMs !== undefined) item.timestampMs = timestampMs;
+    if (classified.subagentLabel) item.subagentLabel = classified.subagentLabel;
     if (classified.interAgent) item.interAgent = classified.interAgent;
     pushNew(item);
   };
@@ -940,12 +944,17 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
         typeof payload.recipient === "string"
           ? payload.recipient
           : state.agentName || state.agentPath || "codex";
+      const subLabel =
+        state.agentName ||
+        state.agentNickname ||
+        (recipient !== "codex" ? recipient : undefined);
       const item: TraceItem = {
         id: `cx-${lineIdx}-agent`,
         kind: "system",
         text,
         charCount: text.length,
-        origin: "agent",
+        origin: "subagent",
+        ...(subLabel ? { subagentLabel: subLabel } : {}),
         interAgent: {
           channel: "subagent",
           fromAgent: author || "subagent",
