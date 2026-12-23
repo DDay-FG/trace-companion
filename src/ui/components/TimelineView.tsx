@@ -827,7 +827,7 @@ export function TimelineView({
   const applyTimelineUpdateRef = useRef(applyTimelineUpdate);
   applyTimelineUpdateRef.current = applyTimelineUpdate;
 
-  // Fetch initial timeline and subscribe to live SSE stream
+  // Subscribe to the live SSE stream. Its first message is the full timeline.
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
@@ -839,22 +839,28 @@ export function TimelineView({
 
     const idsArg = selectedIds.length > 0 ? selectedIds : undefined;
 
-    fetchTimeline({
-      ids: idsArg,
-      expandSwarm,
-      cameraSafe: redaction.cameraSafe,
-      blurTerms: redaction.blurTerms,
-      signal: controller.signal,
-    })
-      .then((res) => {
-        if (controller.signal.aborted) return;
-        applyTimelineUpdateRef.current(res, false);
+    // An EventSource error has no text, so ask once over plain HTTP when the stream fails first
+    let askedOverHttp = false;
+    const loadOverHttp = () => {
+      if (askedOverHttp || initialLoadedRef.current) return;
+      askedOverHttp = true;
+      fetchTimeline({
+        ids: idsArg,
+        expandSwarm,
+        cameraSafe: redaction.cameraSafe,
+        blurTerms: redaction.blurTerms,
+        signal: controller.signal,
       })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : "Failed to load timeline.");
-        setLoading(false);
-      });
+        .then((res) => {
+          if (controller.signal.aborted || initialLoadedRef.current) return;
+          applyTimelineUpdateRef.current(res, false);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || initialLoadedRef.current) return;
+          setError(err instanceof Error ? err.message : "Failed to load timeline.");
+          setLoading(false);
+        });
+    };
 
     const unsubscribe = subscribeTimelineStream(
       {
@@ -867,7 +873,10 @@ export function TimelineView({
         onTimeline: (res) => {
           applyTimelineUpdateRef.current(res, true);
         },
-        onStatus: setStreamStatus,
+        onStatus: (status) => {
+          setStreamStatus(status);
+          if (status === "reconnecting") loadOverHttp();
+        },
       }
     );
 
