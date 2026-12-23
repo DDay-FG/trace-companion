@@ -104,6 +104,26 @@ export function GlassIcon({ size = 13, className }: IconProps) {
   );
 }
 
+export function LockIcon({ size = 11, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
+      <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
+    </svg>
+  );
+}
+
 export function SearchIcon({ size = 13, className }: IconProps) {
   return (
     <svg
@@ -270,26 +290,6 @@ export function MoonIcon({ size = 14, className }: IconProps) {
   );
 }
 
-export function ColumnsIcon({ size = 13, className }: IconProps) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.45"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <rect x="1.75" y="2.5" width="12.5" height="11" rx="1.75" />
-      <line x1="8" y1="2.5" x2="8" y2="13.5" />
-    </svg>
-  );
-}
-
 export function TimelineIcon({ size = 13, className }: IconProps) {
   return (
     <svg
@@ -369,6 +369,28 @@ export function InterAgentIcon({ size = 12, className }: IconProps) {
       <circle cx="12.5" cy="8" r="2" />
       <line x1="5.75" y1="8" x2="10.25" y2="8" />
       <polyline points="8.5 6.25 10.25 8 8.5 9.75" />
+    </svg>
+  );
+}
+
+export function SubagentIcon({ size = 11, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <circle cx="4" cy="4" r="1.85" />
+      <circle cx="12" cy="12" r="1.85" />
+      <path d="M4 5.85v3.15a3 3 0 0 0 3 3h3.15" />
+      <polyline points="8.5 10.25 10.25 12 8.5 13.75" />
     </svg>
   );
 }

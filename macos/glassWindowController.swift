@@ -228,12 +228,12 @@ final class GlassWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
         webView.wantsLayer = true
         webView.layer?.backgroundColor = NSColor.clear.cgColor
 
-        surfaceView.addSubview(webView)
+        surfaceView.contentContainer.addSubview(webView)
         NSLayoutConstraint.activate([
-            webView.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: surfaceView.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: surfaceView.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: surfaceView.contentContainer.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: surfaceView.contentContainer.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: surfaceView.contentContainer.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: surfaceView.contentContainer.bottomAnchor),
         ])
     }
 
@@ -259,13 +259,13 @@ final class GlassWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
         retryButton.action = #selector(retryConnectionClicked)
         statusOverlayView.addSubview(retryButton)
 
-        surfaceView.addSubview(statusOverlayView)
+        surfaceView.contentContainer.addSubview(statusOverlayView)
 
         NSLayoutConstraint.activate([
-            statusOverlayView.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            statusOverlayView.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-            statusOverlayView.topAnchor.constraint(equalTo: surfaceView.topAnchor),
-            statusOverlayView.bottomAnchor.constraint(equalTo: surfaceView.bottomAnchor),
+            statusOverlayView.leadingAnchor.constraint(equalTo: surfaceView.contentContainer.leadingAnchor),
+            statusOverlayView.trailingAnchor.constraint(equalTo: surfaceView.contentContainer.trailingAnchor),
+            statusOverlayView.topAnchor.constraint(equalTo: surfaceView.contentContainer.topAnchor),
+            statusOverlayView.bottomAnchor.constraint(equalTo: surfaceView.contentContainer.bottomAnchor),
 
             dragHeader.leadingAnchor.constraint(equalTo: statusOverlayView.leadingAnchor),
             dragHeader.trailingAnchor.constraint(equalTo: statusOverlayView.trailingAnchor),
@@ -778,8 +778,8 @@ final class GlassWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
             glass: currentState,
             windowOpaque: glassWindow.isOpaque,
             windowLevel: (glassWindow.level == .floating) ? "floating" : "normal",
-            visualEffectState: (surfaceView.state == .active) ? "active" : "other",
-            visualEffectBlendingMode: (surfaceView.blendingMode == .behindWindow) ? "behindWindow" : "withinWindow",
+            visualEffectState: surfaceView.visualEffectStateName,
+            visualEffectBlendingMode: surfaceView.visualEffectBlendingModeName,
             visualEffectMaterial: surfaceView.materialName,
             webViewDrawsBackground: drawsBg
         )

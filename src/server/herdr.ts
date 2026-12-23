@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { redactText } from "../shared/redact.ts";
+import { redactHerdrSnapshot } from "../shared/redact.ts";
 import type {
   HerdrAgentStatus,
   HerdrPaneSummary,
@@ -363,6 +363,11 @@ function scoreTitleOverlap(
   };
 }
 
+// A working agent writes to its session file all the time. A file that did not change for
+// an hour belongs to a different session, even when its title looks the same.
+const WORKING_PANE_MAX_AGE_MS = 60 * 60 * 1000;
+const STALE_SESSION_PENALTY = 5000;
+
 function scorePair(
   pane: ParsedRawPane,
   session: SessionSummary,
@@ -427,6 +432,11 @@ function scorePair(
     (session.thinkingCount > 0 ? 15 : 0) +
     (session.thinkingChars > 200 ? 5 : 0);
 
+  const isStale =
+    pane.status === "working" &&
+    Date.now() - Date.parse(session.updatedAt) > WORKING_PANE_MAX_AGE_MS;
+  const stalePenalty = isStale ? STALE_SESSION_PENALTY : 0;
+
   const confidence: "exact" | "cwd" | "provider" = hasExactTitle
     ? "exact"
     : hasCwdMatch
@@ -434,7 +444,13 @@ function scorePair(
       : "provider";
 
   return {
-    score: titleScore + cwdScore + activityScore + recencyScore + contentBonus,
+    score:
+      titleScore +
+      cwdScore +
+      activityScore +
+      recencyScore +
+      contentBonus -
+      stalePenalty,
     confidence,
   };
 }
@@ -564,61 +580,6 @@ export function matchHerdrPanesToSessions(
     }
     return out;
   });
-}
-
-export function redactHerdrSnapshot(
-  snapshot: HerdrSnapshotResponse,
-  redaction?: RedactionOptions,
-): HerdrSnapshotResponse {
-  if (!redaction?.enabled) return snapshot;
-  return {
-    available: snapshot.available,
-    ...(snapshot.focusedPaneId !== undefined
-      ? { focusedPaneId: redactText(snapshot.focusedPaneId, redaction) }
-      : {}),
-    updatedAt: snapshot.updatedAt,
-    panes: snapshot.panes.map((pane) => ({
-      paneId: redactText(pane.paneId, redaction),
-      ...(pane.workspaceId !== undefined
-        ? { workspaceId: redactText(pane.workspaceId, redaction) }
-        : {}),
-      ...(pane.tabId !== undefined
-        ? { tabId: redactText(pane.tabId, redaction) }
-        : {}),
-      provider: pane.provider,
-      status: pane.status,
-      focused: pane.focused,
-      cwd: redactText(pane.cwd, redaction),
-      title: redactText(pane.title, redaction),
-      ...(pane.matchedSessionId !== undefined
-        ? { matchedSessionId: pane.matchedSessionId }
-        : {}),
-      ...(pane.matchedSessionTitle !== undefined
-        ? {
-            matchedSessionTitle: redactText(
-              pane.matchedSessionTitle,
-              redaction,
-            ),
-          }
-        : {}),
-      ...(pane.matchConfidence !== undefined
-        ? { matchConfidence: pane.matchConfidence }
-        : {}),
-      ...(pane.activeSubagentCount !== undefined
-        ? { activeSubagentCount: pane.activeSubagentCount }
-        : {}),
-      ...(pane.activeSubagentNames !== undefined
-        ? {
-            activeSubagentNames: pane.activeSubagentNames.map((name) =>
-              redactText(name, redaction),
-            ),
-          }
-        : {}),
-      ...(pane.swarmTitle !== undefined
-        ? { swarmTitle: redactText(pane.swarmTitle, redaction) }
-        : {}),
-    })),
-  };
 }
 
 function snapshotSignature(snapshot: HerdrSnapshotResponse): string {

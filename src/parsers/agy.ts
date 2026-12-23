@@ -3,7 +3,6 @@ import path from "node:path";
 import { detectSignals } from "../shared/signals.ts";
 import type { SessionSummary, ToolEvent, TraceItem } from "../shared/types.ts";
 import {
-  buildSummaryFromItems,
   classifyPromptOrigin,
   classifyToolInterAgent,
   cleanTitle,
@@ -14,14 +13,18 @@ import {
   encodeSessionId,
   formatInputPreview,
   isActiveFromMtime,
+  itemsChangedSince,
   normalizeItemTimestamps,
+  ParseStateCache,
   parseTimestampMs,
-  readCompleteLinesFromOffset,
+  pushItem,
+  replaceItem,
   safeReaddir,
   safeStat,
   SUBAGENT_WORKING_WINDOW_MS,
   summarizeToolCall,
   truncatePreview,
+  type ParseState,
 } from "./common.ts";
 
 export type AgyDiscoveredFile = {
@@ -67,21 +70,21 @@ type AgySwarmCoordinatorMeta = {
   workers: AgySwarmWorkerMeta[];
 };
 
-type AgySwarmIndex = {
+export type AgySwarmIndex = {
   coordinators: Map<string, AgySwarmCoordinatorMeta>;
   workerByBrainId: Map<string, AgySwarmWorkerMeta>;
 };
 
-type AgyParseState = {
-  filePath: string;
-  rootDir: string;
-  byteOffset: number;
-  mtimeMs: number;
-  lineIndex: number;
-  items: TraceItem[];
+type AgyParseState = ParseState & {
   pendingToolQueue: number[];
   invokedSubagentNames: Map<number, string>;
   invokedSubagents: Map<string, string>;
+  detectedSubagent: boolean;
+  detectedSubagentLabel?: string;
+  sawCoordinatorSwarmControl: boolean;
+  sawUserInputBeforeParentMessage: boolean;
+  lastToolWasSwarmWait: boolean;
+  itemIds: Set<string>;
   model?: string;
   project?: string;
   cwd?: string;
@@ -102,23 +105,143 @@ type CachedBaseSummary = {
   thinkingChars: number;
   toolCount: number;
   signalCount: number;
+  invokedSubagents: Map<string, string>;
 };
 
 const BASE_SUMMARY_CACHE = new Map<string, CachedBaseSummary>();
-const STATE_CACHE = new Map<string, AgyParseState>();
+const STATES = new ParseStateCache<AgyParseState>((base) => ({
+  ...base,
+  pendingToolQueue: [],
+  invokedSubagentNames: new Map(),
+  invokedSubagents: new Map(),
+  detectedSubagent: false,
+  sawCoordinatorSwarmControl: false,
+  sawUserInputBeforeParentMessage: false,
+  lastToolWasSwarmWait: false,
+  itemIds: new Set(),
+}));
 const DIRECT_SUBAGENT_PARENTS = new Map<
   string,
   { coordBrainId: string; coordLogPath: string; name: string }
 >();
-const MAX_STATE_CACHE = 32;
-
-function putStateCache(key: string, state: AgyParseState): void {
-  if (STATE_CACHE.has(key)) STATE_CACHE.delete(key);
-  STATE_CACHE.set(key, state);
-  if (STATE_CACHE.size > MAX_STATE_CACHE) {
-    const oldest = STATE_CACHE.keys().next().value;
-    if (oldest !== undefined) STATE_CACHE.delete(oldest);
+const HEADER_SUBAGENT_CACHE = new Map<
+  string,
+  {
+    mtimeMs: number;
+    size: number;
+    info: { coordBrainId: string; coordLogPath?: string; name: string } | null;
   }
+>();
+
+const SENDER_UUID_RE =
+  /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+
+function extractWorkerRoleFromContent(content: string): string | undefined {
+  const forMention = /\bfor\s+@([a-z0-9][a-z0-9_-]{0,31})\b/i.exec(content);
+  if (forMention?.[1]) return forMention[1].trim();
+  const youAre =
+    /\bYou are\s+([a-z0-9][a-z0-9_-]{0,31}),\s+one agent in a swarm\b/i.exec(content);
+  if (youAre?.[1]) return youAre[1].trim();
+  return undefined;
+}
+
+function peekDirectSubagentFromHeader(
+  filePath: string,
+  brainId: string,
+  agyDir: string,
+  st: fs.Stats,
+  swarmIndex: AgySwarmIndex,
+): { coordBrainId: string; coordLogPath?: string; name: string } | null {
+  if (swarmIndex.coordinators.has(brainId) || swarmIndex.workerByBrainId.has(brainId)) {
+    return null;
+  }
+  const cacheKey = `${agyDir}::${filePath}`;
+  const cached = HEADER_SUBAGENT_CACHE.get(cacheKey);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.info;
+  }
+  let info: { coordBrainId: string; coordLogPath?: string; name: string } | null = null;
+  try {
+    const readLen = Math.min(st.size, 32768);
+    if (readLen > 0) {
+      const buf = Buffer.allocUnsafe(readLen);
+      const fd = fs.openSync(filePath, "r");
+      let bytesRead = 0;
+      try {
+        bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const lines = buf
+        .subarray(0, bytesRead)
+        .toString("utf8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .slice(0, 6);
+      let sawUserInput = false;
+      for (const line of lines) {
+        let obj: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(line);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+          obj = parsed as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const type = typeof obj.type === "string" ? obj.type : "";
+        const content = typeof obj.content === "string" ? obj.content : "";
+        if (type === "USER_INPUT") {
+          sawUserInput = true;
+          if (
+            /<swarm_worker>/i.test(content) ||
+            /You have just started\.\s*Your assignment/i.test(content)
+          ) {
+            info = {
+              coordBrainId: "swarm",
+              name: extractWorkerRoleFromContent(content) ?? "subagent",
+            };
+            break;
+          }
+          continue;
+        }
+        if (type === "SYSTEM_MESSAGE" && !sawUserInput) {
+          const senderMatch = SENDER_UUID_RE.exec(content);
+          const parentUuid = senderMatch?.[1];
+          if (parentUuid && parentUuid !== brainId) {
+            const parentLog = existingAgyLogPath(agyDir, parentUuid) ?? undefined;
+            const name = extractWorkerRoleFromContent(content) ?? "subagent";
+            info = {
+              coordBrainId: parentUuid,
+              ...(parentLog ? { coordLogPath: parentLog } : {}),
+              name,
+            };
+            if (parentLog) {
+              DIRECT_SUBAGENT_PARENTS.set(`${agyDir}::${brainId}`, {
+                coordBrainId: parentUuid,
+                coordLogPath: parentLog,
+                name,
+              });
+            }
+            break;
+          }
+          if (
+            /<swarm_worker>/i.test(content) ||
+            /You have just started\.\s*Your assignment/i.test(content)
+          ) {
+            info = {
+              coordBrainId: "swarm",
+              name: extractWorkerRoleFromContent(content) ?? "subagent",
+            };
+            break;
+          }
+        }
+      }
+    }
+  } catch {
+    info = null;
+  }
+  HEADER_SUBAGENT_CACHE.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, info });
+  return info;
 }
 
 export function resolveAgyLogPath(agyDir: string, brainId: string): string {
@@ -139,7 +262,7 @@ function existingAgyLogPath(agyDir: string, brainId: string): string | null {
   return null;
 }
 
-function loadAgySwarmIndex(agyDir: string): AgySwarmIndex {
+export function loadAgySwarmIndex(agyDir: string): AgySwarmIndex {
   const coordinators = new Map<string, AgySwarmCoordinatorMeta>();
   const workerByBrainId = new Map<string, AgySwarmWorkerMeta>();
   const brains = safeReaddir(agyDir);
@@ -320,16 +443,27 @@ export function discoverAgyFiles(
     if (!brainEntry.isDirectory()) continue;
     const brainId = brainEntry.name;
     const workerMeta = swarmIndex.workerByBrainId.get(brainId);
-    const directParent = DIRECT_SUBAGENT_PARENTS.get(`${agyDir}::${brainId}`);
-
-    if (!includeSubagents && (workerMeta || directParent)) {
-      continue;
-    }
+    let directParent = DIRECT_SUBAGENT_PARENTS.get(`${agyDir}::${brainId}`);
 
     const chosen = existingAgyLogPath(agyDir, brainId);
     if (!chosen) continue;
     const st = safeStat(chosen);
     if (!st || !st.isFile()) continue;
+
+    if (!workerMeta && !directParent) {
+      const peeked = peekDirectSubagentFromHeader(chosen, brainId, agyDir, st, swarmIndex);
+      if (peeked?.coordLogPath) {
+        directParent = {
+          coordBrainId: peeked.coordBrainId,
+          coordLogPath: peeked.coordLogPath,
+          name: peeked.name,
+        };
+      }
+    }
+
+    if (!includeSubagents && (workerMeta || directParent)) {
+      continue;
+    }
 
     let effectiveMtime = st.mtimeMs;
     const coordMeta = swarmIndex.coordinators.get(brainId);
@@ -435,17 +569,85 @@ function extractInvokedSubagentName(args: unknown): string {
   return "subagent";
 }
 
-function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
-  const touched: TraceItem[] = [];
-  const touchedSet = new Set<number>();
+function extractAgySystemMessageBody(raw: string): string {
+  const withoutPreamble = raw.replace(
+    /^\s*The following is a\s*<SYSTEM_MESSAGE>\s*not actually sent by the user[^\n]*\n*/i,
+    "",
+  );
+  const matches = Array.from(
+    withoutPreamble.matchAll(/<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/gi),
+  );
+  if (matches.length > 0) {
+    const lastBody = matches[matches.length - 1]?.[1]?.trim();
+    if (lastBody) return lastBody;
+  }
+  return withoutPreamble.trim() || raw.trim();
+}
+
+function resolveAgySenderName(
+  rawSender: string,
+  selfBrainId: string,
+  swarmIndex: AgySwarmIndex,
+): string {
+  const trimmed = rawSender.trim();
+  if (!trimmed) return "agent";
+  const baseUuid = trimmed.split("/")[0] ?? trimmed;
+  if (swarmIndex) {
+    const worker = swarmIndex.workerByBrainId.get(baseUuid);
+    if (worker) {
+      return trimmed.includes("/")
+        ? `${worker.memberName}/${trimmed.slice(baseUuid.length + 1)}`
+        : worker.memberName;
+    }
+    if (swarmIndex.coordinators.has(baseUuid)) {
+      return trimmed.includes("/")
+        ? `coordinator/${trimmed.slice(baseUuid.length + 1)}`
+        : "coordinator";
+    }
+  }
+  if (baseUuid === selfBrainId) return "self";
+  return trimmed;
+}
+
+function applyAgyLines(
+  state: AgyParseState,
+  lines: Iterable<string>,
+  swarmIndex: AgySwarmIndex,
+): void {
   const selfBrainId = extractBrainId(state.filePath, state.rootDir);
+  const workerMeta = swarmIndex?.workerByBrainId.get(selfBrainId);
+  const directParent = DIRECT_SUBAGENT_PARENTS.get(
+    `${state.rootDir}::${selfBrainId}`,
+  );
+  const isCoordinatorSession = Boolean(swarmIndex?.coordinators.has(selfBrainId));
+  if (workerMeta || directParent) {
+    state.detectedSubagent = true;
+    state.detectedSubagentLabel =
+      state.detectedSubagentLabel ?? workerMeta?.memberName ?? directParent?.name;
+  }
+  const currentIsSubagent = () =>
+    Boolean(workerMeta || directParent || state.detectedSubagent);
+  const currentSubagentLabel = () =>
+    workerMeta?.memberName ??
+    directParent?.name ??
+    state.detectedSubagentLabel;
+  const currentToAgentName = () => currentSubagentLabel() ?? "agy";
+  const defaultFromAgent = workerMeta
+    ? "coordinator"
+    : directParent
+      ? "parent"
+      : undefined;
 
   const pushNew = (item: TraceItem): number => {
-    const idx = state.items.length;
-    state.items.push(item);
-    touched.push(item);
-    touchedSet.add(idx);
-    return idx;
+    // A transcript can start its step numbers again, so the same id can come back.
+    const baseId = item.id;
+    const baseToolId = item.tool?.id;
+    for (let n = 2; state.itemIds.has(item.id); n++) {
+      item.id = `${baseId}~${n}`;
+      if (item.tool) item.tool.id = `${baseToolId}~${n}`;
+    }
+    state.itemIds.add(item.id);
+    return pushItem(state, item);
   };
 
   for (const line of lines) {
@@ -484,7 +686,28 @@ function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
 
     if (type === "USER_INPUT") {
       const raw = typeof record.content === "string" ? record.content : "";
-      const hasExplicitHumanRequest = /<USER_REQUEST>/i.test(raw);
+      if (
+        !isCoordinatorSession &&
+        !state.sawCoordinatorSwarmControl &&
+        (/<swarm_worker>/i.test(raw) ||
+          /You have just started\.\s*Your assignment/i.test(raw))
+      ) {
+        state.detectedSubagent = true;
+        const role = extractWorkerRoleFromContent(raw);
+        if (role && !state.detectedSubagentLabel) {
+          state.detectedSubagentLabel = role;
+        }
+      }
+      if (!currentIsSubagent()) {
+        state.sawUserInputBeforeParentMessage = true;
+      }
+      const isSub = currentIsSubagent();
+      const subLabel = currentSubagentLabel();
+      const toAgentName = currentToAgentName();
+      const afterSwarmWait = state.lastToolWasSwarmWait;
+      state.lastToolWasSwarmWait = false;
+
+      const hasExplicitHumanRequest = /<USER_REQUEST>/i.test(raw) && !isSub;
       const text = extractAgyUserText(raw);
       if (!state.project && text) {
         const inferred = inferProjectFromText(text);
@@ -501,8 +724,13 @@ function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
         text,
         rawText: raw,
         provider: "agy",
+        isSubagent: isSub,
+        subagentLabel: subLabel,
+        afterSwarmWait,
         isFirstUserPrompt: isFirst,
         hasExplicitHumanRequest,
+        fromAgentHint: defaultFromAgent ?? (isSub ? "coordinator" : undefined),
+        toAgentHint: toAgentName,
       });
       const item: TraceItem = {
         id: `agy-${stepIndex}-user`,
@@ -513,8 +741,110 @@ function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
       };
       if (timestamp) item.timestamp = timestamp;
       if (timestampMs !== undefined) item.timestampMs = timestampMs;
+      if (isSub) item.subagentId = toAgentName;
+      if (classified.subagentLabel) item.subagentLabel = classified.subagentLabel;
       if (classified.interAgent) item.interAgent = classified.interAgent;
       pushNew(item);
+      continue;
+    }
+
+    if (type === "SYSTEM_MESSAGE") {
+      const raw = typeof record.content === "string" ? record.content : "";
+      const body = extractAgySystemMessageBody(raw);
+      if (!body) continue;
+
+      if (
+        !isCoordinatorSession &&
+        !state.sawCoordinatorSwarmControl &&
+        !state.sawUserInputBeforeParentMessage
+      ) {
+        const senderUuidMatch = SENDER_UUID_RE.exec(body);
+        const parentUuid = senderUuidMatch?.[1];
+        if (parentUuid && parentUuid !== selfBrainId) {
+          state.detectedSubagent = true;
+          const role = extractWorkerRoleFromContent(body);
+          if (role && !state.detectedSubagentLabel) {
+            state.detectedSubagentLabel = role;
+          }
+          const parentLog = existingAgyLogPath(state.rootDir, parentUuid);
+          if (parentLog && !DIRECT_SUBAGENT_PARENTS.has(`${state.rootDir}::${selfBrainId}`)) {
+            DIRECT_SUBAGENT_PARENTS.set(`${state.rootDir}::${selfBrainId}`, {
+              coordBrainId: parentUuid,
+              coordLogPath: parentLog,
+              name: state.detectedSubagentLabel ?? "subagent",
+            });
+          }
+        } else if (
+          /<swarm_worker>/i.test(body) ||
+          /You have just started\.\s*Your assignment/i.test(body)
+        ) {
+          state.detectedSubagent = true;
+          const role = extractWorkerRoleFromContent(body);
+          if (role && !state.detectedSubagentLabel) {
+            state.detectedSubagentLabel = role;
+          }
+        }
+      }
+
+      const isSub = currentIsSubagent();
+      const subLabel = currentSubagentLabel();
+      const toAgentName = currentToAgentName();
+      const senderMatch = /sender=([a-zA-Z0-9._:/-]+)/.exec(body);
+      const resolvedSender = senderMatch?.[1]
+        ? resolveAgySenderName(senderMatch[1], selfBrainId, swarmIndex)
+        : defaultFromAgent;
+      const isInterAgentMsg =
+        /\[Message\]\s+timestamp=/i.test(body) ||
+        /\[swarm\]/i.test(body) ||
+        /\[board\]/i.test(body) ||
+        /new board message/i.test(body) ||
+        /Your assignment \(recorded on the board/i.test(body) ||
+        /You have just started\.\s*Your assignment/i.test(body) ||
+        /<swarm_worker>/i.test(body);
+      const classified = classifyPromptOrigin({
+        text: body,
+        rawText: raw,
+        provider: "agy",
+        isSubagent: isSub && isInterAgentMsg,
+        subagentLabel: subLabel,
+        isFirstUserPrompt: false,
+        hasExplicitHumanRequest: false,
+        fromAgentHint: resolvedSender,
+        toAgentHint: toAgentName,
+        isSystemMeta: true,
+      });
+      if (
+        classified.origin === "subagent" ||
+        classified.origin === "agent" ||
+        classified.interAgent
+      ) {
+        const item: TraceItem = {
+          id: `agy-${stepIndex}-sysmsg`,
+          kind: "user",
+          text: body,
+          charCount: body.length,
+          origin: classified.origin === "subagent" ? "subagent" : "agent",
+          ...(classified.subagentLabel
+            ? { subagentLabel: classified.subagentLabel }
+            : {}),
+          ...(classified.interAgent ? { interAgent: classified.interAgent } : {}),
+        };
+        if (timestamp) item.timestamp = timestamp;
+        if (timestampMs !== undefined) item.timestampMs = timestampMs;
+        if (isSub) item.subagentId = toAgentName;
+        pushNew(item);
+      } else {
+        const item: TraceItem = {
+          id: `agy-${stepIndex}-sys`,
+          kind: "system",
+          text: body,
+          charCount: body.length,
+          origin: "system",
+        };
+        if (timestamp) item.timestamp = timestamp;
+        if (timestampMs !== undefined) item.timestampMs = timestampMs;
+        pushNew(item);
+      }
       continue;
     }
 
@@ -523,8 +853,17 @@ function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
         typeof record.model === "string" ? record.model : state.model;
       if (model) state.model = model;
 
-      const thinking =
-        typeof record.thinking === "string" ? record.thinking.trim() : "";
+      const rawThinking =
+        typeof record.thinking === "string"
+          ? record.thinking
+          : typeof record.thought === "string"
+            ? record.thought
+            : typeof record.reasoning === "string"
+              ? record.reasoning
+              : typeof record.thinking_process === "string"
+                ? record.thinking_process
+                : "";
+      const thinking = rawThinking.trim();
       if (thinking) {
         const signals = detectSignals(thinking);
         const item: TraceItem = {
@@ -558,12 +897,28 @@ function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
       const toolCalls = Array.isArray(record.tool_calls)
         ? record.tool_calls
         : [];
+      let calledSwarmWait = false;
       for (let ti = 0; ti < toolCalls.length; ti++) {
         const rawCall = toolCalls[ti];
         if (!rawCall || typeof rawCall !== "object") continue;
         const call = rawCall as Record<string, unknown>;
         const name = typeof call.name === "string" ? call.name : "tool";
         const args = call.args !== undefined ? call.args : call.arguments;
+        const lowerName = name.toLowerCase();
+        if (lowerName === "swarm_wait" || lowerName.endsWith("__swarm_wait")) {
+          calledSwarmWait = true;
+          if (!isCoordinatorSession && !state.sawCoordinatorSwarmControl && !state.sawUserInputBeforeParentMessage) {
+            state.detectedSubagent = true;
+          }
+        } else if (lowerName === "swarm" || lowerName.endsWith("__swarm")) {
+          const act =
+            args && typeof args === "object" && !Array.isArray(args)
+              ? String((args as Record<string, unknown>).action ?? "").toLowerCase()
+              : "";
+          if (act === "add" || act === "title" || act === "kill") {
+            state.sawCoordinatorSwarmControl = true;
+          }
+        }
         const inputPreview = formatInputPreview(args);
         if (!state.project && inputPreview) {
           const inferred = inferProjectFromText(inputPreview);
@@ -608,20 +963,27 @@ function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
           state.invokedSubagentNames.set(idx, extractInvokedSubagentName(args));
         }
       }
+      if (calledSwarmWait) {
+        state.lastToolWasSwarmWait = true;
+      } else if (toolCalls.length > 0 || content.length > 0) {
+        state.lastToolWasSwarmWait = false;
+      }
       continue;
     }
 
-    if (type === "GENERIC") {
+    if (type === "GENERIC" || type === "ERROR_MESSAGE") {
       const content = typeof record.content === "string" ? record.content : "";
       const errorStr = typeof record.error === "string" ? record.error : "";
-      const isError = record.status === "ERROR" || Boolean(errorStr);
+      const isError =
+        type === "ERROR_MESSAGE" || record.status === "ERROR" || Boolean(errorStr);
       const combined = errorStr
         ? content
           ? `${errorStr}\n${content}`
           : errorStr
         : content;
 
-      if (state.pendingToolQueue.length > 0) {
+      // An ERROR_MESSAGE is about the session. It is not the result of a pending tool.
+      if (type === "GENERIC" && state.pendingToolQueue.length > 0) {
         const idx = state.pendingToolQueue.shift()!;
         const targetItem = state.items[idx];
         const subName = state.invokedSubagentNames.get(idx);
@@ -657,16 +1019,7 @@ function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
             ...targetItem,
             tool: updatedTool,
           };
-          state.items[idx] = updatedItem;
-          if (!touchedSet.has(idx)) {
-            touched.push(updatedItem);
-            touchedSet.add(idx);
-          } else {
-            const existingTouched = touched.findIndex(
-              (t) => t.id === updatedItem.id,
-            );
-            if (existingTouched >= 0) touched[existingTouched] = updatedItem;
-          }
+          replaceItem(state, idx, updatedItem);
         }
       } else if (isError && combined.trim()) {
         const item: TraceItem = {
@@ -697,62 +1050,36 @@ function applyAgyLines(state: AgyParseState, lines: string[]): TraceItem[] {
       pushNew(item);
     }
   }
-
-  return touched;
 }
 
-function ensureAgyState(
+function updateAgyState(
   filePath: string,
   agyDir: string,
   st: fs.Stats,
+  swarmIndex: AgySwarmIndex,
+  isOpen: boolean,
 ): AgyParseState {
-  const cacheKey = `${agyDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  if (!state || state.byteOffset > st.size) {
-    state = {
-      filePath,
-      rootDir: agyDir,
-      byteOffset: 0,
-      mtimeMs: st.mtimeMs,
-      lineIndex: 0,
-      items: [],
-      pendingToolQueue: [],
-      invokedSubagentNames: new Map(),
-      invokedSubagents: new Map(),
-    };
-  }
-
-  if (state.byteOffset < st.size) {
-    const chunk = readCompleteLinesFromOffset(filePath, state.byteOffset);
-    if (chunk.reset) {
-      state.items = [];
-      state.pendingToolQueue = [];
-      state.invokedSubagentNames.clear();
-      state.invokedSubagents.clear();
-      state.lineIndex = 0;
-    }
-    applyAgyLines(state, chunk.lines);
-    state.byteOffset = chunk.nextByteOffset;
-    state.mtimeMs = chunk.mtimeMs;
-  } else {
-    state.mtimeMs = st.mtimeMs;
-  }
-
-  putStateCache(cacheKey, state);
-  return state;
+  return STATES.update(
+    filePath,
+    agyDir,
+    st,
+    (state, lines) => applyAgyLines(state, lines, swarmIndex),
+    isOpen,
+  );
 }
 
 function getBaseSummaryForExistingFile(
   filePath: string,
   agyDir: string,
   st: fs.Stats,
+  swarmIndex: AgySwarmIndex,
 ): CachedBaseSummary {
   const cached = BASE_SUMMARY_CACHE.get(filePath);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
     return cached;
   }
 
-  const state = ensureAgyState(filePath, agyDir, st);
+  const state = updateAgyState(filePath, agyDir, st, swarmIndex, false);
   const brainId = extractBrainId(filePath, agyDir);
   const project = state.project
     ? deriveProjectName(state.project)
@@ -787,6 +1114,7 @@ function getBaseSummaryForExistingFile(
     thinkingChars,
     toolCount,
     signalCount,
+    invokedSubagents: state.invokedSubagents,
   };
   BASE_SUMMARY_CACHE.set(filePath, base);
   return base;
@@ -795,14 +1123,20 @@ function getBaseSummaryForExistingFile(
 function buildWorkerSummary(
   worker: AgySwarmWorkerMeta,
   agyDir: string,
-  coordContext?: { project?: string; cwd?: string },
+  coordContext: { project?: string; cwd?: string },
+  swarmIndex: AgySwarmIndex,
 ): SessionSummary {
   const id = encodeSessionId("agy", worker.workerLogPath, agyDir);
   const parentSessionId = encodeSessionId("agy", worker.coordLogPath, agyDir);
   const st = safeStat(worker.workerLogPath);
 
   if (st && st.isFile()) {
-    const base = getBaseSummaryForExistingFile(worker.workerLogPath, agyDir, st);
+    const base = getBaseSummaryForExistingFile(
+      worker.workerLogPath,
+      agyDir,
+      st,
+      swarmIndex,
+    );
     const agentState = computeWorkerAgentState(worker, st.mtimeMs);
     const isActive = !worker.killed && agentState === "working";
     const summary: SessionSummary = {
@@ -896,7 +1230,7 @@ function buildCoordinatorSubagents(
   coordContext: {
     project?: string;
     cwd?: string;
-    invokedSubagents?: Map<string, string>;
+    invokedSubagents: Map<string, string>;
   },
 ): {
   subagents: SessionSummary[];
@@ -914,7 +1248,7 @@ function buildCoordinatorSubagents(
   if (coordMeta) {
     for (const worker of coordMeta.workers) {
       seenBrainIds.add(worker.brainId);
-      const summary = buildWorkerSummary(worker, agyDir, coordContext);
+      const summary = buildWorkerSummary(worker, agyDir, coordContext, swarmIndex);
       // Omit dead killed workers that produced zero work
       if (
         summary.agentState === "killed" &&
@@ -932,16 +1266,33 @@ function buildCoordinatorSubagents(
   }
 
   // Merge direct invoke_subagent children not already represented in members.json
-  if (coordContext.invokedSubagents && coordContext.invokedSubagents.size > 0) {
+  const mergedDirectChildren = new Map<string, string>(
+    coordContext.invokedSubagents,
+  );
+  const dirPrefix = `${agyDir}::`;
+  for (const [cacheKey, entry] of DIRECT_SUBAGENT_PARENTS) {
+    if (!cacheKey.startsWith(dirPrefix)) continue;
+    if (entry.coordBrainId !== coordBrainId) continue;
+    const childBrainId = cacheKey.slice(dirPrefix.length);
+    if (!mergedDirectChildren.has(childBrainId)) {
+      mergedDirectChildren.set(childBrainId, entry.name);
+    }
+  }
+  if (mergedDirectChildren.size > 0) {
     const parentSessionId = encodeSessionId("agy", coordFilePath, agyDir);
-    for (const [childBrainId, childName] of coordContext.invokedSubagents) {
+    for (const [childBrainId, childName] of mergedDirectChildren) {
       if (seenBrainIds.has(childBrainId)) continue;
       const childLogPath = existingAgyLogPath(agyDir, childBrainId);
       if (!childLogPath) continue;
       const st = safeStat(childLogPath);
       if (!st || !st.isFile()) continue;
       seenBrainIds.add(childBrainId);
-      const base = getBaseSummaryForExistingFile(childLogPath, agyDir, st);
+      const base = getBaseSummaryForExistingFile(
+        childLogPath,
+        agyDir,
+        st,
+        swarmIndex,
+      );
       const agentState: SessionSummary["agentState"] =
         Date.now() - st.mtimeMs <= SUBAGENT_WORKING_WINDOW_MS
           ? "working"
@@ -991,28 +1342,43 @@ function buildCoordinatorSubagents(
   };
 }
 
+function summarizeWorker(
+  worker: AgySwarmWorkerMeta,
+  agyDir: string,
+  swarmIndex: AgySwarmIndex,
+): SessionSummary {
+  const coordSt = safeStat(worker.coordLogPath);
+  const coordBase =
+    coordSt && coordSt.isFile()
+      ? getBaseSummaryForExistingFile(
+          worker.coordLogPath,
+          agyDir,
+          coordSt,
+          swarmIndex,
+        )
+      : undefined;
+  return buildWorkerSummary(
+    worker,
+    agyDir,
+    { project: coordBase?.project, cwd: coordBase?.cwd },
+    swarmIndex,
+  );
+}
+
 function buildAgySummaryWithSwarm(
   filePath: string,
   agyDir: string,
   base: CachedBaseSummary,
   swarmIndex: AgySwarmIndex,
-  invokedSubagents?: Map<string, string>,
 ): { summary: SessionSummary; subagents: SessionSummary[] } {
   const brainId = extractBrainId(filePath, agyDir);
 
-  // Worker path
   const workerMeta = swarmIndex.workerByBrainId.get(brainId);
   if (workerMeta) {
-    const coordSt = safeStat(workerMeta.coordLogPath);
-    const coordBase =
-      coordSt && coordSt.isFile()
-        ? getBaseSummaryForExistingFile(workerMeta.coordLogPath, agyDir, coordSt)
-        : undefined;
-    const summary = buildWorkerSummary(workerMeta, agyDir, {
-      project: coordBase?.project,
-      cwd: coordBase?.cwd,
-    });
-    return { summary, subagents: [] };
+    return {
+      summary: summarizeWorker(workerMeta, agyDir, swarmIndex),
+      subagents: [],
+    };
   }
 
   // Direct invoke_subagent child path
@@ -1054,7 +1420,7 @@ function buildAgySummaryWithSwarm(
     {
       project: base.project,
       cwd: base.cwd,
-      invokedSubagents,
+      invokedSubagents: base.invokedSubagents,
     },
   );
 
@@ -1092,33 +1458,43 @@ function buildAgySummaryWithSwarm(
 export function summarizeAgyFile(
   filePath: string,
   agyDir: string,
+  swarmIndex = loadAgySwarmIndex(agyDir),
 ): SessionSummary | null {
+  const st = safeStat(filePath);
+  if (!st || !st.isFile()) {
+    const worker = swarmIndex.workerByBrainId.get(extractBrainId(filePath, agyDir));
+    return worker ? summarizeWorker(worker, agyDir, swarmIndex) : null;
+  }
+  const base = getBaseSummaryForExistingFile(filePath, agyDir, st, swarmIndex);
+  return buildAgySummaryWithSwarm(filePath, agyDir, base, swarmIndex).summary;
+}
+
+function openAgySession(
+  filePath: string,
+  agyDir: string,
+): {
+  state: AgyParseState | null;
+  summary: SessionSummary;
+  subagents: SessionSummary[];
+} | null {
   const swarmIndex = loadAgySwarmIndex(agyDir);
   const st = safeStat(filePath);
   if (!st || !st.isFile()) {
-    const brainId = extractBrainId(filePath, agyDir);
-    const workerMeta = swarmIndex.workerByBrainId.get(brainId);
-    if (!workerMeta) return null;
-    const coordSt = safeStat(workerMeta.coordLogPath);
-    const coordBase =
-      coordSt && coordSt.isFile()
-        ? getBaseSummaryForExistingFile(workerMeta.coordLogPath, agyDir, coordSt)
-        : undefined;
-    return buildWorkerSummary(workerMeta, agyDir, {
-      project: coordBase?.project,
-      cwd: coordBase?.cwd,
-    });
+    // A new worker is in the swarm list before its transcript is on disk.
+    const summary = summarizeAgyFile(filePath, agyDir, swarmIndex);
+    return summary && { state: null, summary, subagents: [] };
   }
 
-  const base = getBaseSummaryForExistingFile(filePath, agyDir, st);
-  const cachedState = STATE_CACHE.get(`${agyDir}::${filePath}`);
-  return buildAgySummaryWithSwarm(
+  const state = updateAgyState(filePath, agyDir, st, swarmIndex, true);
+  const base = getBaseSummaryForExistingFile(filePath, agyDir, st, swarmIndex);
+  const { summary, subagents } = buildAgySummaryWithSwarm(
     filePath,
     agyDir,
     base,
     swarmIndex,
-    cachedState?.invokedSubagents,
-  ).summary;
+  );
+  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
+  return { state, summary, subagents };
 }
 
 export function parseAgyFile(
@@ -1130,43 +1506,13 @@ export function parseAgyFile(
   byteOffset: number;
   subagents: SessionSummary[];
 } | null {
-  const swarmIndex = loadAgySwarmIndex(agyDir);
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) {
-    const brainId = extractBrainId(filePath, agyDir);
-    const workerMeta = swarmIndex.workerByBrainId.get(brainId);
-    if (!workerMeta) return null;
-    const coordSt = safeStat(workerMeta.coordLogPath);
-    const coordBase =
-      coordSt && coordSt.isFile()
-        ? getBaseSummaryForExistingFile(workerMeta.coordLogPath, agyDir, coordSt)
-        : undefined;
-    return {
-      summary: buildWorkerSummary(workerMeta, agyDir, {
-        project: coordBase?.project,
-        cwd: coordBase?.cwd,
-      }),
-      items: [],
-      byteOffset: 0,
-      subagents: [],
-    };
-  }
-
-  const state = ensureAgyState(filePath, agyDir, st);
-  const base = getBaseSummaryForExistingFile(filePath, agyDir, st);
-  const { summary, subagents } = buildAgySummaryWithSwarm(
-    filePath,
-    agyDir,
-    base,
-    swarmIndex,
-    state.invokedSubagents,
-  );
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-
+  const session = openAgySession(filePath, agyDir);
+  if (!session) return null;
+  const { state, summary, subagents } = session;
   return {
     summary,
-    items: state.items.map(cloneTraceItem),
-    byteOffset: state.byteOffset,
+    items: state?.items.map(cloneTraceItem) ?? [],
+    byteOffset: state?.byteOffset ?? 0,
     subagents,
   };
 }
@@ -1181,101 +1527,13 @@ export function readAgyIncremental(
   byteOffset: number;
   subagents: SessionSummary[];
 } | null {
-  const swarmIndex = loadAgySwarmIndex(agyDir);
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) {
-    const brainId = extractBrainId(filePath, agyDir);
-    const workerMeta = swarmIndex.workerByBrainId.get(brainId);
-    if (!workerMeta) return null;
-    const coordSt = safeStat(workerMeta.coordLogPath);
-    const coordBase =
-      coordSt && coordSt.isFile()
-        ? getBaseSummaryForExistingFile(workerMeta.coordLogPath, agyDir, coordSt)
-        : undefined;
-    return {
-      items: [],
-      summary: buildWorkerSummary(workerMeta, agyDir, {
-        project: coordBase?.project,
-        cwd: coordBase?.cwd,
-      }),
-      byteOffset: 0,
-      subagents: [],
-    };
-  }
-
-  const cacheKey = `${agyDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  let deltaItems: TraceItem[] = [];
-
-  if (state && state.byteOffset === fromByteOffset && st.size >= fromByteOffset) {
-    if (st.size > fromByteOffset) {
-      const chunk = readCompleteLinesFromOffset(filePath, fromByteOffset);
-      deltaItems = applyAgyLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      state.mtimeMs = st.mtimeMs;
-    }
-  } else {
-    state = {
-      filePath,
-      rootDir: agyDir,
-      byteOffset: 0,
-      mtimeMs: st.mtimeMs,
-      lineIndex: 0,
-      items: [],
-      pendingToolQueue: [],
-      invokedSubagentNames: new Map(),
-      invokedSubagents: new Map(),
-    };
-    if (fromByteOffset > 0 && fromByteOffset <= st.size) {
-      const prefixBuf = Buffer.allocUnsafe(fromByteOffset);
-      const fd = fs.openSync(filePath, "r");
-      let read = 0;
-      try {
-        while (read < fromByteOffset) {
-          const n = fs.readSync(fd, prefixBuf, read, fromByteOffset - read, read);
-          if (n <= 0) break;
-          read += n;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-      const prefixLines = prefixBuf
-        .subarray(0, read)
-        .toString("utf8")
-        .split(/\r?\n/)
-        .filter(Boolean);
-      applyAgyLines(state, prefixLines);
-      state.byteOffset = read;
-
-      const chunk = readCompleteLinesFromOffset(filePath, read);
-      deltaItems = applyAgyLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      const chunk = readCompleteLinesFromOffset(filePath, 0);
-      deltaItems = applyAgyLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    }
-  }
-
-  putStateCache(cacheKey, state);
-  const base = getBaseSummaryForExistingFile(filePath, agyDir, st);
-  const { summary, subagents } = buildAgySummaryWithSwarm(
-    filePath,
-    agyDir,
-    base,
-    swarmIndex,
-    state.invokedSubagents,
-  );
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-
+  const session = openAgySession(filePath, agyDir);
+  if (!session) return null;
+  const { state, summary, subagents } = session;
   return {
-    items: deltaItems.map(cloneTraceItem),
+    items: state ? itemsChangedSince(state, fromByteOffset) : [],
     summary,
-    byteOffset: state.byteOffset,
+    byteOffset: state?.byteOffset ?? 0,
     subagents,
   };
 }

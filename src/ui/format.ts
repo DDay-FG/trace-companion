@@ -88,17 +88,18 @@ export function formatRelativeTime(iso?: string): string {
   return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
 
+// One shared formatter: building a new one for every timestamp is slow on long traces.
+const CLOCK_FORMAT = new Intl.DateTimeFormat("en-US", {
+  hour12: false,
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
 export function formatClockTime(iso?: string): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return "";
-  const d = new Date(ts);
-  return d.toLocaleTimeString("en-US", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  return Number.isNaN(ts) ? "" : CLOCK_FORMAT.format(ts);
 }
 
 export function formatDuration(ms?: number): string {
@@ -261,13 +262,7 @@ export function syncUrlOptions(opts: {
 
 export function formatClockFromMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "";
-  const d = new Date(ms);
-  return d.toLocaleTimeString("en-US", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  return CLOCK_FORMAT.format(ms);
 }
 
 export function formatGapDuration(ms: number): string {

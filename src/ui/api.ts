@@ -3,6 +3,7 @@ import type {
   Provider,
   SessionDetail,
   SessionSummary,
+  TimelineEvent,
   TimelineResponse,
   TraceItem,
 } from "../shared/types.ts";
@@ -85,28 +86,6 @@ export async function fetchSessionDetail(
     );
   }
   return (await res.json()) as SessionDetail;
-}
-
-export async function fetchCompareSessions(opts: {
-  ids?: string[];
-  cameraSafe: boolean;
-  blurTerms: string;
-  signal?: AbortSignal;
-}): Promise<SessionDetail[]> {
-  const params = new URLSearchParams();
-  if (opts.ids && opts.ids.length > 0) {
-    params.set("ids", opts.ids.join(","));
-  }
-  appendRedactionParams(params, opts);
-
-  const res = await fetch(`/api/compare?${params.toString()}`, {
-    signal: opts.signal,
-  });
-  if (!res.ok) {
-    throw new Error(`Compare request failed (${res.status})`);
-  }
-  const data = (await res.json()) as { sessions?: SessionDetail[] };
-  return Array.isArray(data.sessions) ? data.sessions : [];
 }
 
 export async function fetchTimeline(opts: {
@@ -331,6 +310,33 @@ export function mergeTraceItems(existing: TraceItem[], incoming: TraceItem[]): T
     }
   }
   return next;
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => sameJson(left[key], right[key]))
+  );
+}
+
+/**
+ * A timeline update carries every event again. Keep the objects of the events that did not
+ * change, so that only new and changed rows render.
+ */
+export function keepUnchangedEvents(
+  existing: TimelineEvent[],
+  incoming: TimelineEvent[]
+): TimelineEvent[] {
+  const byId = new Map(existing.map((ev) => [ev.id, ev]));
+  return incoming.map((ev) => {
+    const prev = byId.get(ev.id);
+    return prev && sameJson(prev, ev) ? prev : ev;
+  });
 }
 
 export interface StreamSubagentsPayload {

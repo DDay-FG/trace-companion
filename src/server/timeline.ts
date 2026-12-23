@@ -12,6 +12,7 @@ import type {
   ToolEvent,
   TraceItem,
 } from "../shared/types.ts";
+import { SUBAGENT_WORKING_WINDOW_MS } from "../parsers/common.ts";
 import { resolveAuxiliaryWatchPaths } from "./watcher.ts";
 
 export interface TimelineDataSource {
@@ -33,6 +34,7 @@ export type TimelineStreamOptions = {
   throttleMs?: number;
   pollIntervalMs?: number;
   heartbeatIntervalMs?: number;
+  activityRecheckMs?: number;
 };
 
 type SortableEvent = {
@@ -141,6 +143,7 @@ export function buildTimeline(details: SessionDetail[]): TimelineResponse {
             : {}),
           ...(item.origin ? { origin: item.origin } : {}),
           ...(item.interAgent ? { interAgent: item.interAgent } : {}),
+          ...(item.opaqueReason ? { opaqueReason: item.opaqueReason } : {}),
         };
         sortable.push({ event, laneIdx, itemIdx });
         activeThinking = event;
@@ -215,13 +218,16 @@ export function buildTimeline(details: SessionDetail[]): TimelineResponse {
         activeThinking = null;
         const origin = item.origin ?? "human";
         const kind =
-          origin === "agent"
-            ? "agent-prompt"
-            : origin === "system"
-              ? item.interAgent
-                ? "inter-agent"
-                : "agent-prompt"
-              : "human-prompt";
+          origin === "subagent"
+            ? "subagent-prompt"
+            : origin === "agent"
+              ? "agent-prompt"
+              : origin === "system"
+                ? item.interAgent
+                  ? "inter-agent"
+                  : "agent-prompt"
+                : "human-prompt";
+        const subagentLabel = item.subagentLabel ?? (origin === "subagent" ? item.subagentId : undefined);
         const event: TimelineEvent = {
           id: eventId,
           sessionId: s.id,
@@ -234,6 +240,7 @@ export function buildTimeline(details: SessionDetail[]): TimelineResponse {
           text: item.text,
           charCount: item.charCount,
           origin,
+          ...(subagentLabel ? { subagentLabel } : {}),
           ...(item.interAgent ? { interAgent: item.interAgent } : {}),
         };
         sortable.push({ event, laneIdx, itemIdx });
@@ -262,7 +269,25 @@ export function buildTimeline(details: SessionDetail[]): TimelineResponse {
 
       if (item.kind === "system") {
         activeThinking = null;
-        if (item.interAgent) {
+        if (item.origin === "subagent") {
+          const subagentLabel = item.subagentLabel ?? item.subagentId;
+          const event: TimelineEvent = {
+            id: eventId,
+            sessionId: s.id,
+            provider: s.provider,
+            sessionTitle: s.title,
+            ...(model ? { model } : {}),
+            kind: "subagent-prompt",
+            ...(item.timestamp ? { timestamp: item.timestamp } : {}),
+            timestampMs: tsMs,
+            text: item.text,
+            charCount: item.charCount,
+            origin: "subagent",
+            ...(subagentLabel ? { subagentLabel } : {}),
+            ...(item.interAgent ? { interAgent: item.interAgent } : {}),
+          };
+          sortable.push({ event, laneIdx, itemIdx });
+        } else if (item.interAgent) {
           const event: TimelineEvent = {
             id: eventId,
             sessionId: s.id,
@@ -558,6 +583,7 @@ export class TimelineStreamManager {
   private readonly throttleMs: number;
   private readonly pollIntervalMs: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly activityRecheckMs: number;
   private readonly activeCleanups = new Set<() => void>();
   private readonly activeWatchers = new Set<FSWatcher>();
 
@@ -565,6 +591,7 @@ export class TimelineStreamManager {
     this.throttleMs = opts.throttleMs ?? 250;
     this.pollIntervalMs = opts.pollIntervalMs ?? 450;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 15_000;
+    this.activityRecheckMs = opts.activityRecheckMs ?? SUBAGENT_WORKING_WINDOW_MS;
   }
 
   get activeCount(): number {
@@ -602,6 +629,14 @@ export class TimelineStreamManager {
       initialLoad.timeline,
       initialLoad.details,
     );
+
+    // A session stops being active because time passes, and no file changes then. While
+    // a lane shows as active, load the timeline again after this time.
+    const nextRecheckMs = (timeline: TimelineResponse): number =>
+      timeline.lanes.some((lane) => lane.isActive)
+        ? Date.now() + this.activityRecheckMs
+        : Infinity;
+    let recheckAtMs = nextRecheckMs(initialLoad.timeline);
 
     const lastFileStats = new Map<string, string>();
     const desiredWatchPaths = new Set<string>();
@@ -768,6 +803,7 @@ export class TimelineStreamManager {
         );
         if (closed) return;
         syncWatchers(currentSessionIds, nextLoad.details);
+        recheckAtMs = nextRecheckMs(nextLoad.timeline);
         const nextSig = computeTimelineSignature(
           nextLoad.timeline,
           nextLoad.details,
@@ -837,7 +873,7 @@ export class TimelineStreamManager {
               changed = true;
             }
           }
-          if (changed) {
+          if (changed || Date.now() >= recheckAtMs) {
             scheduleThrottledRebuild();
           }
         }, this.pollIntervalMs);

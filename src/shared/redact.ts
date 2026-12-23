@@ -130,14 +130,6 @@ function redactToolWithCompiled(
   };
 }
 
-export function redactToolEvent(
-  tool: ToolEvent,
-  options?: RedactionOptions,
-): ToolEvent {
-  if (!options?.enabled) return tool;
-  return redactToolWithCompiled(tool, compileCustomTerms(options.customTerms));
-}
-
 function redactInterAgentWithCompiled(
   meta: InterAgentMeta,
   customRe: RegExp | null,
@@ -164,7 +156,7 @@ function redactTraceItemWithCompiled(
   const next: TraceItem = {
     ...item,
     text,
-    charCount: text.length,
+    charCount: item.opaqueReason ? 0 : text.length,
   };
   if (item.model !== undefined) {
     next.model = redactTextWithCompiled(item.model, customRe);
@@ -172,13 +164,19 @@ function redactTraceItemWithCompiled(
   if (item.subagentId !== undefined) {
     next.subagentId = redactTextWithCompiled(item.subagentId, customRe);
   }
+  if (item.subagentLabel !== undefined) {
+    next.subagentLabel = redactTextWithCompiled(item.subagentLabel, customRe);
+  }
   if (item.tool !== undefined) {
     next.tool = redactToolWithCompiled(item.tool, customRe);
   }
   if (item.interAgent !== undefined) {
     next.interAgent = redactInterAgentWithCompiled(item.interAgent, customRe);
   }
-  if (item.kind === "thinking") {
+  if (item.opaqueReason !== undefined) {
+    next.opaqueReason = redactTextWithCompiled(item.opaqueReason, customRe);
+  }
+  if (item.kind === "thinking" && !item.opaqueReason) {
     const signals = detectSignals(text);
     if (signals.length > 0) {
       next.signals = signals;
@@ -242,11 +240,27 @@ export function redactHerdrSnapshot(
   if (!options?.enabled) return snapshot;
   const customRe = compileCustomTerms(options.customTerms);
   return {
-    ...snapshot,
+    available: snapshot.available,
+    ...(snapshot.focusedPaneId !== undefined
+      ? { focusedPaneId: redactTextWithCompiled(snapshot.focusedPaneId, customRe) }
+      : {}),
+    updatedAt: snapshot.updatedAt,
     panes: snapshot.panes.map((pane) => ({
-      ...pane,
+      paneId: redactTextWithCompiled(pane.paneId, customRe),
+      ...(pane.workspaceId !== undefined
+        ? { workspaceId: redactTextWithCompiled(pane.workspaceId, customRe) }
+        : {}),
+      ...(pane.tabId !== undefined
+        ? { tabId: redactTextWithCompiled(pane.tabId, customRe) }
+        : {}),
+      provider: pane.provider,
+      status: pane.status,
+      focused: pane.focused,
       cwd: redactTextWithCompiled(pane.cwd, customRe),
       title: redactTextWithCompiled(pane.title, customRe),
+      ...(pane.matchedSessionId !== undefined
+        ? { matchedSessionId: pane.matchedSessionId }
+        : {}),
       ...(pane.matchedSessionTitle !== undefined
         ? {
             matchedSessionTitle: redactTextWithCompiled(
@@ -255,17 +269,21 @@ export function redactHerdrSnapshot(
             ),
           }
         : {}),
+      ...(pane.matchConfidence !== undefined
+        ? { matchConfidence: pane.matchConfidence }
+        : {}),
+      ...(pane.activeSubagentCount !== undefined
+        ? { activeSubagentCount: pane.activeSubagentCount }
+        : {}),
       ...(pane.activeSubagentNames !== undefined
         ? {
-            activeSubagentNames: pane.activeSubagentNames.map((n) =>
-              redactTextWithCompiled(n, customRe),
+            activeSubagentNames: pane.activeSubagentNames.map((name) =>
+              redactTextWithCompiled(name, customRe),
             ),
           }
         : {}),
       ...(pane.swarmTitle !== undefined
-        ? {
-            swarmTitle: redactTextWithCompiled(pane.swarmTitle, customRe),
-          }
+        ? { swarmTitle: redactTextWithCompiled(pane.swarmTitle, customRe) }
         : {}),
     })),
   };
@@ -293,13 +311,19 @@ export function redactTimelineResponse(
         ...ev,
         sessionTitle: redactTextWithCompiled(ev.sessionTitle, customRe),
         text,
-        charCount: text.length,
+        charCount: ev.opaqueReason ? 0 : text.length,
       };
       if (ev.model !== undefined) {
         next.model = redactTextWithCompiled(ev.model, customRe);
       }
+      if (ev.subagentLabel !== undefined) {
+        next.subagentLabel = redactTextWithCompiled(ev.subagentLabel, customRe);
+      }
       if (ev.interAgent !== undefined) {
         next.interAgent = redactInterAgentWithCompiled(ev.interAgent, customRe);
+      }
+      if (ev.opaqueReason !== undefined) {
+        next.opaqueReason = redactTextWithCompiled(ev.opaqueReason, customRe);
       }
       if (ev.tool !== undefined) {
         next.tool = redactToolWithCompiled(ev.tool, customRe);
@@ -309,7 +333,7 @@ export function redactTimelineResponse(
           redactToolWithCompiled(t, customRe),
         );
       }
-      if (ev.kind === "thinking") {
+      if (ev.kind === "thinking" && !ev.opaqueReason) {
         const signals = detectSignals(text);
         if (signals.length > 0) {
           next.signals = signals;
@@ -353,8 +377,10 @@ export function redactSessionDetail(
   let signalCount = 0;
   for (const item of items) {
     if (item.kind === "thinking") {
-      thinkingCount += 1;
-      thinkingChars += item.charCount;
+      if (!item.opaqueReason) {
+        thinkingCount += 1;
+        thinkingChars += item.charCount;
+      }
       signalCount += item.signals?.length ?? 0;
     }
   }

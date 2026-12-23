@@ -364,36 +364,41 @@ export function App() {
       setDetail(null);
     }
 
-    fetchSessionDetail(selectedId, {
-      cameraSafe,
-      blurTerms,
-      signal: controller.signal,
-    })
-      .then((loaded) => {
-        if (controller.signal.aborted) return;
-        setDetail(loaded);
-        setDetailLoading(false);
-        if (!loaded.summary.parentSessionId && loaded.subagents.length > 0) {
-          setParentContext(null);
-        }
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setDetailError(
-          err instanceof Error ? err.message : "Could not load session detail."
-        );
-        setDetailLoading(false);
-      });
+    let loaded = false;
+    const applyDetail = (next: SessionDetail) => {
+      loaded = true;
+      setDetail(next);
+      setDetailLoading(false);
+      setDetailError(null);
+      if (!next.summary.parentSessionId && next.subagents.length > 0) {
+        setParentContext(null);
+      }
+    };
+
+    // The stream sends the full session first. An EventSource error has no text, so ask once
+    // over plain HTTP when the stream fails before that.
+    let askedOverHttp = false;
+    const loadOverHttp = () => {
+      if (askedOverHttp || loaded) return;
+      askedOverHttp = true;
+      fetchSessionDetail(selectedId, { cameraSafe, blurTerms, signal: controller.signal })
+        .then((next) => {
+          if (!controller.signal.aborted && !loaded) applyDetail(next);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || loaded) return;
+          setDetailError(
+            err instanceof Error ? err.message : "Could not load session detail."
+          );
+          setDetailLoading(false);
+        });
+    };
 
     const unsubscribe = subscribeSessionStream(
       selectedId,
       { cameraSafe, blurTerms },
       {
-        onInit: (initDetail) => {
-          setDetail(initDetail);
-          setDetailLoading(false);
-          setDetailError(null);
-        },
+        onInit: applyDetail,
         onAppend: (payload) => {
           setDetail((curr) => {
             if (!curr || curr.summary.id !== selectedId) return curr;
@@ -454,7 +459,10 @@ export function App() {
             list.map((s) => (s.id === nextSummary.id ? nextSummary : s))
           );
         },
-        onStatus: setStreamStatus,
+        onStatus: (status) => {
+          setStreamStatus(status);
+          if (status === "reconnecting") loadOverHttp();
+        },
       }
     );
 

@@ -8,8 +8,8 @@ import {
   HerdrService,
   matchHerdrPanesToSessions,
   parseHerdrRawSnapshot,
-  redactHerdrSnapshot,
 } from "../../src/server/herdr.ts";
+import { redactHerdrSnapshot } from "../../src/shared/redact.ts";
 import {
   createServer,
   type ServerDataSource,
@@ -309,6 +309,42 @@ describe("herdr integration", () => {
     // Ensure all 5 panes got distinct sessions
     const assignedIds = matched.map((p) => p.matchedSessionId);
     expect(new Set(assignedIds).size).toBe(5);
+  });
+
+  test("matches a working pane to the session that runs now, not to an old one with a similar title", () => {
+    const pane = {
+      paneId: "constructed-pane",
+      provider: "codex" as const,
+      status: "working" as const,
+      focused: false,
+      cwd: "/home/alice/projects/demo",
+      title: "Check parser tests",
+      revision: 1,
+      stateChangeSeq: 1,
+      orderIndex: 0,
+    };
+    const session = (id: string, title: string, ageMs: number): SessionSummary => ({
+      id,
+      provider: "codex",
+      title,
+      project: "demo",
+      cwd: "/home/alice/projects/demo",
+      filePath: `/home/alice/${id}.jsonl`,
+      updatedAt: new Date(Date.now() - ageMs).toISOString(),
+      isActive: ageMs < 60_000,
+      thinkingCount: 1,
+      thinkingChars: 300,
+      toolCount: 1,
+      signalCount: 0,
+      subagentCount: 0,
+    });
+    const old = session("old", "Check the parser and its tests", 16 * 60 * 60 * 1000);
+    const live = session("live", "Constructed request", 1000);
+    const match = (status: "working" | "idle", sessions: SessionSummary[]) =>
+      matchHerdrPanesToSessions([{ ...pane, status }], sessions)[0]!.matchedSessionId;
+    expect(match("working", [old, live])).toBe("live");
+    expect(match("working", [old])).toBe("old");
+    expect(match("idle", [old, live])).toBe("old");
   });
 
   test("falls back gracefully when herdr binary is unavailable", async () => {

@@ -53,17 +53,32 @@ const SIBLING_WINDOW_MS = 15 * 60 * 1000;
 
 const SUMMARY_CACHE = new Map<
   string,
-  { fingerprint: string; summary: SessionSummary }
+  { fingerprint: string; isRunning: boolean; summary: SessionSummary }
 >();
 
-const LAST_ITEM_MAP = new Map<string, Map<string, string>>();
+// For each run, the item signatures at the last few byte offsets. Every reader has its
+// own offset, so a list refresh must not replace what an open stream compares with.
+const ITEM_SIGNATURES = new Map<string, Map<number, Map<string, string>>>();
+const MAX_SIGNATURE_OFFSETS = 8;
+
+function itemSignature(item: TraceItem): string {
+  return `${item.charCount}:${item.tool?.outputLines ?? 0}:${item.tool?.isError ?? false}`;
+}
+
+const TEAMUP_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".venv",
+  "venv",
+  "dist",
+  "build",
+  "target",
+  ".next",
+]);
 
 export function discoverTeamupFiles(teamupDir: string): TeamupDiscoveredFile[] {
   const results: TeamupDiscoveredFile[] = [];
-  const projects = safeReaddir(teamupDir);
-  for (const projEntry of projects) {
-    if (!projEntry.isDirectory()) continue;
-    const runsDir = path.join(teamupDir, projEntry.name, ".teamup", "runs");
+  const collectRunsIn = (runsDir: string, project: string) => {
     const runEntries = safeReaddir(runsDir);
     for (const runEntry of runEntries) {
       if (!runEntry.isDirectory()) continue;
@@ -72,13 +87,39 @@ export function discoverTeamupFiles(teamupDir: string): TeamupDiscoveredFile[] {
       if (!st || !st.isFile()) continue;
       results.push({
         filePath: resultPath,
-        project: projEntry.name,
+        project,
         runName: runEntry.name,
         mtimeMs: st.mtimeMs,
         size: st.size,
       });
     }
-  }
+  };
+
+  const walk = (dir: string, depth: number, topProject?: string) => {
+    const entries = safeReaddir(dir);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === ".teamup") {
+        collectRunsIn(
+          path.join(dir, ".teamup", "runs"),
+          topProject || path.basename(dir) || "teamup",
+        );
+        continue;
+      }
+      if (entry.name.startsWith(".") || TEAMUP_SKIP_DIRS.has(entry.name)) {
+        continue;
+      }
+      if (depth < 3) {
+        walk(
+          path.join(dir, entry.name),
+          depth + 1,
+          topProject || entry.name,
+        );
+      }
+    }
+  };
+
+  walk(teamupDir, 0);
   return results;
 }
 
@@ -154,18 +195,35 @@ function parseTeamupEvents(
 
       if (itType === "reasoning" && type === "item.completed") {
         const text = typeof it.text === "string" ? it.text.trim() : "";
-        if (!text) continue;
-        const signals = detectSignals(text);
-        const item: TraceItem = {
-          id: `tu-reason-${itId}`,
-          kind: "thinking",
-          text,
-          charCount: text.length,
-        };
-        if (ts) item.timestamp = ts;
-        if (model) item.model = model;
-        if (signals.length > 0) item.signals = signals;
-        items.push(item);
+        const hasEncrypted =
+          typeof it.encrypted_content === "string" &&
+          it.encrypted_content.trim().length > 0;
+        if (text) {
+          const signals = detectSignals(text);
+          const item: TraceItem = {
+            id: `tu-reason-${itId}`,
+            kind: "thinking",
+            text,
+            charCount: text.length,
+          };
+          if (ts) item.timestamp = ts;
+          if (model) item.model = model;
+          if (signals.length > 0) item.signals = signals;
+          items.push(item);
+        } else if (hasEncrypted) {
+          const opaqueReason =
+            "Encrypted reasoning block (summary withheld by provider)";
+          const item: TraceItem = {
+            id: `tu-reason-${itId}`,
+            kind: "thinking",
+            text: opaqueReason,
+            charCount: 0,
+            opaqueReason,
+          };
+          if (ts) item.timestamp = ts;
+          if (model) item.model = model;
+          items.push(item);
+        }
       } else if (itType === "agent_message" && type === "item.completed") {
         const text = typeof it.text === "string" ? it.text.trim() : "";
         if (!text) continue;
@@ -248,17 +306,47 @@ function parseTeamupEvents(
         const block = rawBlock as Record<string, unknown>;
         if (block.type === "thinking" && typeof block.thinking === "string") {
           const text = block.thinking.trim();
-          if (!text) continue;
-          const signals = detectSignals(text);
+          const hasSignature =
+            typeof block.signature === "string" &&
+            block.signature.trim().length > 0;
+          if (text) {
+            const signals = detectSignals(text);
+            const item: TraceItem = {
+              id: `tu-${i}-${bi}-think`,
+              kind: "thinking",
+              text,
+              charCount: text.length,
+            };
+            if (ts) item.timestamp = ts;
+            if (model) item.model = model;
+            if (signals.length > 0) item.signals = signals;
+            items.push(item);
+          } else if (hasSignature) {
+            const opaqueReason =
+              "Redacted thinking block (content withheld by Anthropic API)";
+            const item: TraceItem = {
+              id: `tu-${i}-${bi}-think`,
+              kind: "thinking",
+              text: opaqueReason,
+              charCount: 0,
+              opaqueReason,
+            };
+            if (ts) item.timestamp = ts;
+            if (model) item.model = model;
+            items.push(item);
+          }
+        } else if (block.type === "redacted_thinking") {
+          const opaqueReason =
+            "Redacted thinking block (content withheld by Anthropic API)";
           const item: TraceItem = {
-            id: `tu-${i}-${bi}-think`,
+            id: `tu-${i}-${bi}-redacted-think`,
             kind: "thinking",
-            text,
-            charCount: text.length,
+            text: opaqueReason,
+            charCount: 0,
+            opaqueReason,
           };
           if (ts) item.timestamp = ts;
           if (model) item.model = model;
-          if (signals.length > 0) item.signals = signals;
           items.push(item);
         } else if (block.type === "text" && typeof block.text === "string") {
           const text = block.text.trim();
@@ -528,8 +616,7 @@ export function parseTeamupFile(
   const updatedMs = metaState.maxMtimeMs || st.mtimeMs;
   const updatedIso = new Date(updatedMs).toISOString();
   normalizeItemTimestamps(items, startedAt, updatedIso);
-  const isActive =
-    result.state === "running" || isActiveFromMtime(updatedMs);
+  const isRunning = result.state === "running";
 
   const cwd =
     typeof result.cwd === "string" && result.cwd.trim()
@@ -546,20 +633,26 @@ export function parseTeamupFile(
     model,
     updatedAt: updatedIso,
     startedAt,
-    isActive,
+    isActive: isRunning || isActiveFromMtime(updatedMs),
     items,
   });
 
   SUMMARY_CACHE.set(resultFilePath, {
     fingerprint: metaState.fingerprint,
+    isRunning,
     summary,
   });
 
-  const itemHashes = new Map<string, string>();
-  for (const it of items) {
-    itemHashes.set(it.id, `${it.charCount}:${it.tool?.outputLines ?? 0}:${it.tool?.isError ?? false}`);
+  const byOffset = ITEM_SIGNATURES.get(resultFilePath) ?? new Map();
+  ITEM_SIGNATURES.set(resultFilePath, byOffset);
+  byOffset.delete(metaState.totalBytes);
+  byOffset.set(
+    metaState.totalBytes,
+    new Map(items.map((it) => [it.id, itemSignature(it)])),
+  );
+  if (byOffset.size > MAX_SIGNATURE_OFFSETS) {
+    byOffset.delete(byOffset.keys().next().value!);
   }
-  LAST_ITEM_MAP.set(resultFilePath, itemHashes);
 
   const linkedRuns = includeLinkedRuns
     ? findTeamupSiblingRuns(resultFilePath, teamupDir)
@@ -586,7 +679,7 @@ export function summarizeTeamupFile(
     return {
       ...cached.summary,
       isActive:
-        cached.summary.isActive ||
+        cached.isRunning ||
         isActiveFromMtime(metaState.maxMtimeMs || st.mtimeMs),
     };
   }
@@ -611,14 +704,13 @@ export function readTeamupIncremental(
     return { items: [], summary, byteOffset: fromByteOffset };
   }
 
-  const prevHashes = LAST_ITEM_MAP.get(resultFilePath) ?? new Map<string, string>();
+  const previous = ITEM_SIGNATURES.get(resultFilePath)?.get(fromByteOffset);
   const parsed = parseTeamupFile(resultFilePath, teamupDir, false);
   if (!parsed) return null;
 
-  const changed = parsed.items.filter((it) => {
-    const sig = `${it.charCount}:${it.tool?.outputLines ?? 0}:${it.tool?.isError ?? false}`;
-    return prevHashes.get(it.id) !== sig;
-  });
+  const changed = parsed.items.filter(
+    (it) => previous?.get(it.id) !== itemSignature(it),
+  );
 
   return {
     items: changed,

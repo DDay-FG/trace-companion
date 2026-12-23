@@ -6,6 +6,7 @@ import {
   formatProviderTag,
   SIGNAL_META,
 } from "../format.ts";
+import { LockIcon } from "../icons.tsx";
 import { TraceProse } from "../labHighlight.tsx";
 
 interface ThinkingBlockProps {
@@ -17,7 +18,7 @@ interface ThinkingBlockProps {
   onSelectSignalKind?: (kind: SignalKind) => void;
 }
 
-export function ThinkingBlock({
+export const ThinkingBlock = React.memo(function ThinkingBlock({
   item,
   turnNumber,
   provider,
@@ -43,6 +44,35 @@ export function ThinkingBlock({
   const timeLabel = formatClockTime(item.timestamp);
   const charCount = item.charCount || item.text.length;
   const paddedTurn = String(turnNumber).padStart(2, "0");
+  const isOpaque = Boolean(item.opaqueReason);
+
+  if (isOpaque) {
+    return (
+      <article
+        className={`thinking-block is-opaque${isFocused ? " is-focused" : ""}`}
+        data-thinking-id={item.id}
+        data-provider={provider}
+        data-lab={provider}
+        aria-label="Withheld reasoning turn"
+      >
+        <div className="thinking-opaque-row">
+          <span className="thinking-opaque-left">
+            {timeLabel && <time className="thinking-time">{timeLabel}</time>}
+            <span className="lab-tag" data-lab={provider}>
+              {formatProviderTag(provider)}
+            </span>
+            <span className="thinking-turn">#{paddedTurn}</span>
+            <span className="thinking-opaque-badge">
+              <LockIcon size={10} />
+              <span>Withheld</span>
+            </span>
+            <span className="thinking-opaque-note">{item.opaqueReason}</span>
+          </span>
+          {item.model && <span className="thinking-model">{item.model}</span>}
+        </div>
+      </article>
+    );
+  }
 
   return (
     <article
@@ -92,4 +122,4 @@ export function ThinkingBlock({
       </div>
     </article>
   );
-}
+});
