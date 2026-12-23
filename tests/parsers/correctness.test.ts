@@ -1,9 +1,14 @@
 // All session files in this test are constructed by hand. None come from a real session.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { listSessions, readSession, type ParserRoots } from "../../src/parsers/index.ts";
+import {
+  listSessions,
+  readIncremental,
+  readSession,
+  type ParserRoots,
+} from "../../src/parsers/index.ts";
 import type { Provider, SessionDetail } from "../../src/shared/types.ts";
 
 let tmpRoot = "";
@@ -30,6 +35,10 @@ beforeAll(() => {
     teamupDir: path.join(tmpRoot, "teamup"),
   };
   for (const dir of Object.values(roots)) fs.mkdirSync(dir, { recursive: true });
+});
+
+afterEach(() => {
+  setSystemTime();
 });
 
 afterAll(() => {
@@ -254,5 +263,30 @@ describe("Codex rollouts", () => {
       ["call-ok", false],
       ["call-bad", true],
     ]);
+  });
+});
+
+describe("teamup runs", () => {
+  function writeRun(name: string, result: Record<string, unknown>): string {
+    const dir = path.join(roots.teamupDir, "demoRepo", ".teamup", "runs", name);
+    writeJsonl(path.join(dir, "events.jsonl"), []);
+    fs.writeFileSync(path.join(dir, "result.json"), JSON.stringify(result));
+    return path.join(dir, "result.json");
+  }
+  const reasoning = (id: string) => ({
+    type: "item.completed",
+    item: { id, type: "reasoning", text: `Constructed thought ${id}` },
+  });
+
+  test("a list refresh does not take new events away from an open session", async () => {
+    const file = writeRun("20261206-130500-2-codex-live", { agent: "codex", state: "running" });
+    const events = path.join(path.dirname(file), "events.jsonl");
+    fs.appendFileSync(events, `${JSON.stringify(reasoning("one"))}\n`);
+    const opened = await openSession(file, "teamup");
+
+    fs.appendFileSync(events, `${JSON.stringify(reasoning("two"))}\n`);
+    await listSessions({ roots, provider: "teamup" });
+    const delta = await readIncremental(opened.summary.id, opened.byteOffset, { roots });
+    expect(delta!.items.map((i) => i.text)).toEqual(["Constructed thought two"]);
   });
 });

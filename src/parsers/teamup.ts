@@ -56,7 +56,14 @@ const SUMMARY_CACHE = new Map<
   { fingerprint: string; summary: SessionSummary }
 >();
 
-const LAST_ITEM_MAP = new Map<string, Map<string, string>>();
+// For each run, the item signatures at the last few byte offsets. Every reader has its
+// own offset, so a list refresh must not replace what an open stream compares with.
+const ITEM_SIGNATURES = new Map<string, Map<number, Map<string, string>>>();
+const MAX_SIGNATURE_OFFSETS = 8;
+
+function itemSignature(item: TraceItem): string {
+  return `${item.charCount}:${item.tool?.outputLines ?? 0}:${item.tool?.isError ?? false}`;
+}
 
 const TEAMUP_SKIP_DIRS = new Set([
   "node_modules",
@@ -636,11 +643,16 @@ export function parseTeamupFile(
     summary,
   });
 
-  const itemHashes = new Map<string, string>();
-  for (const it of items) {
-    itemHashes.set(it.id, `${it.charCount}:${it.tool?.outputLines ?? 0}:${it.tool?.isError ?? false}`);
+  const byOffset = ITEM_SIGNATURES.get(resultFilePath) ?? new Map();
+  ITEM_SIGNATURES.set(resultFilePath, byOffset);
+  byOffset.delete(metaState.totalBytes);
+  byOffset.set(
+    metaState.totalBytes,
+    new Map(items.map((it) => [it.id, itemSignature(it)])),
+  );
+  if (byOffset.size > MAX_SIGNATURE_OFFSETS) {
+    byOffset.delete(byOffset.keys().next().value!);
   }
-  LAST_ITEM_MAP.set(resultFilePath, itemHashes);
 
   const linkedRuns = includeLinkedRuns
     ? findTeamupSiblingRuns(resultFilePath, teamupDir)
@@ -692,14 +704,13 @@ export function readTeamupIncremental(
     return { items: [], summary, byteOffset: fromByteOffset };
   }
 
-  const prevHashes = LAST_ITEM_MAP.get(resultFilePath) ?? new Map<string, string>();
+  const previous = ITEM_SIGNATURES.get(resultFilePath)?.get(fromByteOffset);
   const parsed = parseTeamupFile(resultFilePath, teamupDir, false);
   if (!parsed) return null;
 
-  const changed = parsed.items.filter((it) => {
-    const sig = `${it.charCount}:${it.tool?.outputLines ?? 0}:${it.tool?.isError ?? false}`;
-    return prevHashes.get(it.id) !== sig;
-  });
+  const changed = parsed.items.filter(
+    (it) => previous?.get(it.id) !== itemSignature(it),
+  );
 
   return {
     items: changed,
