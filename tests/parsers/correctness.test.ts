@@ -278,6 +278,17 @@ describe("teamup runs", () => {
     item: { id, type: "reasoning", text: `Constructed thought ${id}` },
   });
 
+  test("a finished run stops being active", async () => {
+    const file = writeRun("20261206-130000-1-codex-ended", { agent: "codex", state: "done" });
+    const isActive = async () => {
+      const runs = await listSessions({ roots, provider: "teamup" });
+      return runs.find((s) => s.filePath === file)!.isActive;
+    };
+    expect(await isActive()).toBe(true);
+    setSystemTime(new Date(Date.now() + 10 * 60 * 1000));
+    expect(await isActive()).toBe(false);
+  });
+
   test("a list refresh does not take new events away from an open session", async () => {
     const file = writeRun("20261206-130500-2-codex-live", { agent: "codex", state: "running" });
     const events = path.join(path.dirname(file), "events.jsonl");

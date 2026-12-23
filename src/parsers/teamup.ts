@@ -53,7 +53,7 @@ const SIBLING_WINDOW_MS = 15 * 60 * 1000;
 
 const SUMMARY_CACHE = new Map<
   string,
-  { fingerprint: string; summary: SessionSummary }
+  { fingerprint: string; isRunning: boolean; summary: SessionSummary }
 >();
 
 // For each run, the item signatures at the last few byte offsets. Every reader has its
@@ -616,8 +616,7 @@ export function parseTeamupFile(
   const updatedMs = metaState.maxMtimeMs || st.mtimeMs;
   const updatedIso = new Date(updatedMs).toISOString();
   normalizeItemTimestamps(items, startedAt, updatedIso);
-  const isActive =
-    result.state === "running" || isActiveFromMtime(updatedMs);
+  const isRunning = result.state === "running";
 
   const cwd =
     typeof result.cwd === "string" && result.cwd.trim()
@@ -634,12 +633,13 @@ export function parseTeamupFile(
     model,
     updatedAt: updatedIso,
     startedAt,
-    isActive,
+    isActive: isRunning || isActiveFromMtime(updatedMs),
     items,
   });
 
   SUMMARY_CACHE.set(resultFilePath, {
     fingerprint: metaState.fingerprint,
+    isRunning,
     summary,
   });
 
@@ -679,7 +679,7 @@ export function summarizeTeamupFile(
     return {
       ...cached.summary,
       isActive:
-        cached.summary.isActive ||
+        cached.isRunning ||
         isActiveFromMtime(metaState.maxMtimeMs || st.mtimeMs),
     };
   }
