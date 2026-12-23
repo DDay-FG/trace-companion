@@ -9,7 +9,7 @@ interface ToolRowProps {
   toggleVersion: number;
 }
 
-export function ToolRow({ tool, allExpanded, toggleVersion }: ToolRowProps) {
+export const ToolRow = React.memo(function ToolRow({ tool, allExpanded, toggleVersion }: ToolRowProps) {
   const [expanded, setExpanded] = useState(allExpanded);
   const [copiedField, setCopiedField] = useState<"input" | "output" | null>(null);
 
@@ -128,4 +128,4 @@ export function ToolRow({ tool, allExpanded, toggleVersion }: ToolRowProps) {
       )}
     </div>
   );
-}
+});

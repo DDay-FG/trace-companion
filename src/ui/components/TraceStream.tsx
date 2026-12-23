@@ -66,7 +66,7 @@ interface TraceStreamProps {
   onScrollRatio?: (ratio: number) => void;
 }
 
-function PromptBlock({
+const PromptBlock = React.memo(function PromptBlock({
   item,
   provider,
 }: {
@@ -214,9 +214,9 @@ function PromptBlock({
       )}
     </section>
   );
-}
+});
 
-function AssistantBlock({
+const AssistantBlock = React.memo(function AssistantBlock({
   item,
   provider,
 }: {
@@ -236,9 +236,9 @@ function AssistantBlock({
       </div>
     </section>
   );
-}
+});
 
-function SystemLineBlock({ item }: { item: TraceItem }) {
+const SystemLineBlock = React.memo(function SystemLineBlock({ item }: { item: TraceItem }) {
   const isLong = item.text.length > 200;
   const [expanded, setExpanded] = useState(false);
   const displayText =
@@ -267,7 +267,7 @@ function SystemLineBlock({ item }: { item: TraceItem }) {
       )}
     </div>
   );
-}
+});
 
 export function TraceStream({
   detail,
@@ -919,7 +919,9 @@ export function TraceStream({
                       turnNumber={thinkingTurnNumbers.get(item.id) ?? 1}
                       provider={summary.provider}
                       isFocused={focusedThinkingId === item.id}
-                      activeSignalKey={activeSignalKey}
+                      activeSignalKey={
+                        activeSignalKey?.startsWith(`${item.id}:`) ? activeSignalKey : null
+                      }
                       onSelectSignalKind={handleToggleSignalKind}
                     />
                   );

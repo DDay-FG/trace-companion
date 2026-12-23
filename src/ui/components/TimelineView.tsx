@@ -9,6 +9,7 @@ import type {
 } from "../../shared/types.ts";
 import {
   fetchTimeline,
+  keepUnchangedEvents,
   subscribeTimelineStream,
   type RedactionQuery,
   type StreamStatus,
@@ -473,6 +474,182 @@ function TimelineCard({
   );
 }
 
+interface TimelineEventRowProps extends Omit<TimelineCardProps, "event"> {
+  event: TimelineEvent;
+  gridStyle?: React.CSSProperties;
+  gridColumn?: string;
+}
+
+/** Memoized: a long timeline has thousands of rows, and most updates change only a few of them. */
+const TimelineEventRow = React.memo(function TimelineEventRow({
+  event,
+  gridStyle,
+  gridColumn,
+  ...card
+}: TimelineEventRowProps) {
+  const isHuman = event.kind === "human-prompt";
+  return (
+    <div
+      className={`tl-event-row${isFullSpanEvent(event) ? " is-full-span" : ""}`}
+      style={gridStyle}
+    >
+      <div className="tl-time-cell">
+        <span
+          className={`tl-time-node${isHuman ? " is-human" : ""}`}
+          data-lab={isHuman ? undefined : event.provider}
+          aria-hidden="true"
+        />
+        <time className="tl-time-text">{formatClockFromMs(event.timestampMs)}</time>
+      </div>
+
+      <div className="tl-card-cell" style={gridColumn ? { gridColumn } : undefined}>
+        <TimelineCard event={event} {...card} />
+      </div>
+    </div>
+  );
+});
+
+function isFullSpanEvent(event: TimelineEvent): boolean {
+  return (
+    event.kind === "human-prompt" ||
+    event.kind === "subagent-prompt" ||
+    event.kind === "agent-prompt" ||
+    event.kind === "inter-agent"
+  );
+}
+
+interface TimelineScrubberProps {
+  events: TimelineEvent[];
+  rowCount: number;
+  zoom: TimelineZoom;
+  containerWidth: number;
+  scrollerRef: React.RefObject<HTMLDivElement | null>;
+  onScrub: () => void;
+}
+
+/**
+ * Right-edge time scrubber and minimap. It keeps the scroll position in its own state,
+ * so that a scroll step renders this rail only and not every timeline row.
+ */
+function TimelineScrubber({
+  events,
+  rowCount,
+  zoom,
+  containerWidth,
+  scrollerRef,
+  onScrub,
+}: TimelineScrubberProps) {
+  const [thumb, setThumb] = useState<{ topPct: number; heightPct: number }>({
+    topPct: 0,
+    heightPct: 100,
+  });
+  const [timeLabel, setTimeLabel] = useState<string | null>(null);
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const draggingRef = useRef<boolean>(false);
+
+  // Update the viewport thumb on scroll and whenever the content height can change
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const updateThumb = () => {
+      const total = Math.max(1, el.scrollHeight);
+      const view = Math.max(1, el.clientHeight);
+      const heightPct = Math.max(8, Math.min(100, (view / total) * 100));
+      const maxScroll = Math.max(1, total - view);
+      const ratio = Math.max(0, Math.min(1, el.scrollTop / maxScroll));
+      setThumb({ topPct: ratio * (100 - heightPct), heightPct });
+    };
+    updateThumb();
+    el.addEventListener("scroll", updateThumb, { passive: true });
+    return () => el.removeEventListener("scroll", updateThumb);
+  }, [rowCount, zoom, containerWidth, scrollerRef]);
+
+  // Minimap blips distributed across timeline index so dense clusters stay readable
+  const blips = useMemo(() => {
+    const maxBlips = 140;
+    const step = Math.max(1, Math.ceil(events.length / maxBlips));
+    const denom = Math.max(1, events.length - 1);
+    const out: Array<{ event: TimelineEvent; pct: number }> = [];
+    for (let i = 0; i < events.length; i += step) {
+      out.push({ event: events[i]!, pct: (i / denom) * 100 });
+    }
+    return out;
+  }, [events]);
+
+  const scrubToClientY = (clientY: number, smooth: boolean) => {
+    const rail = railRef.current;
+    const scroller = scrollerRef.current;
+    if (!rail || !scroller) return;
+    const rect = rail.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    onScrub();
+    scroller.scrollTo({
+      top: ratio * maxScroll,
+      behavior:
+        smooth && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          ? "smooth"
+          : "auto",
+    });
+    const ev = events[Math.round(ratio * (events.length - 1))];
+    if (ev) setTimeLabel(formatClockFromMs(ev.timestampMs));
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    draggingRef.current = true;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    scrubToClientY(e.clientY, true);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    scrubToClientY(e.clientY, false);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
+    setTimeLabel(null);
+  };
+
+  return (
+    <div
+      className="tl-scrubber"
+      ref={railRef}
+      role="slider"
+      aria-label="Timeline time scrubber"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(thumb.topPct)}
+      tabIndex={0}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
+      <div className="tl-scrubber-track">
+        {blips.map(({ event, pct }) => (
+          <span
+            key={event.id}
+            className={`tl-scrub-blip${event.kind === "human-prompt" ? " is-human" : ""}${event.kind === "agent-prompt" || event.kind === "inter-agent" ? " is-inter" : ""}`}
+            data-lab={event.kind === "human-prompt" ? undefined : event.provider}
+            style={{ top: `${pct}%` }}
+          />
+        ))}
+        <div
+          className="tl-scrub-thumb"
+          style={{ top: `${thumb.topPct}%`, height: `${thumb.heightPct}%` }}
+        />
+      </div>
+      {timeLabel && <div className="tl-scrub-tooltip">{timeLabel}</div>}
+    </div>
+  );
+}
+
 type TimelineRowItem =
   | { type: "gap"; id: string; durationMs: number; fromMs: number; toMs: number }
   | { type: "event"; event: TimelineEvent };
@@ -501,31 +678,22 @@ export function TimelineView({
   const [liveFollow, setLiveFollow] = useState<boolean>(true);
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => new Set());
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [newEventIds, setNewEventIds] = useState<Set<string>>(() => new Set());
   const [expandedGaps, setExpandedGaps] = useState<Set<string>>(() => new Set());
   const [addMenuOpen, setAddMenuOpen] = useState<boolean>(false);
 
   const [containerWidth, setContainerWidth] = useState<number>(() => window.innerWidth);
-  const [scrollThumb, setScrollThumb] = useState<{ topPct: number; heightPct: number }>({
-    topPct: 0,
-    heightPct: 100,
-  });
-  const [scrubTimeLabel, setScrubTimeLabel] = useState<string | null>(null);
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const scrubberRef = useRef<HTMLDivElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const initialLoadedRef = useRef<boolean>(false);
-  const draggingScrubRef = useRef<boolean>(false);
   const liveFollowRef = useRef<boolean>(liveFollow);
-  const hoveredIdRef = useRef<string | null>(hoveredId);
+  const hoveredIdRef = useRef<string | null>(null);
   const pinnedCountRef = useRef<number>(pinnedIds.size);
 
   liveFollowRef.current = liveFollow;
-  hoveredIdRef.current = hoveredId;
   pinnedCountRef.current = pinnedIds.size;
 
   // Sync preset IDs when caller explicitly requests specific linked sessions
@@ -645,7 +813,11 @@ export function TimelineView({
         initialLoadedRef.current = true;
       }
 
-      setTimeline(incoming);
+      setTimeline((prev) =>
+        prev
+          ? { ...incoming, events: keepUnchangedEvents(prev.events, incoming.events) }
+          : incoming
+      );
       setLoading(false);
       setError(null);
     },
@@ -758,25 +930,7 @@ export function TimelineView({
     return out;
   }, [filteredEvents]);
 
-  // Update scrubber viewport thumb smoothly on scroll
-  const updateThumb = useCallback(() => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    const total = Math.max(1, el.scrollHeight);
-    const view = Math.max(1, el.clientHeight);
-    const heightPct = Math.max(8, Math.min(100, (view / total) * 100));
-    const maxScroll = Math.max(1, total - view);
-    const ratio = Math.max(0, Math.min(1, el.scrollTop / maxScroll));
-    const topPct = ratio * (100 - heightPct);
-    setScrollThumb({ topPct, heightPct });
-  }, []);
-
-  useEffect(() => {
-    updateThumb();
-  }, [rows.length, zoom, containerWidth, updateThumb]);
-
   const handleScroll = useCallback(() => {
-    updateThumb();
     const el = scrollerRef.current;
     if (!el) return;
     const maxScroll = el.scrollHeight - el.clientHeight;
@@ -787,7 +941,7 @@ export function TimelineView({
     } else if (distFromBottom <= 64 && unreadCount > 0) {
       setUnreadCount(0);
     }
-  }, [unreadCount, updateThumb]);
+  }, [unreadCount]);
 
   // Smooth Ctrl/Cmd + Wheel zoom support
   const handleWheel = useCallback(
@@ -820,67 +974,14 @@ export function TimelineView({
   }, []);
 
   const handleCardHoverChange = useCallback((id: string, isHovered: boolean) => {
-    hoveredIdRef.current = isHovered
-      ? id
-      : hoveredIdRef.current === id
-        ? null
-        : hoveredIdRef.current;
-    setHoveredId((curr) => {
-      if (isHovered) return id;
-      return curr === id ? null : curr;
-    });
+    if (isHovered) hoveredIdRef.current = id;
+    else if (hoveredIdRef.current === id) hoveredIdRef.current = null;
   }, []);
 
-  // Scrubber click/drag pointer handling
-  const scrubToClientY = useCallback(
-    (clientY: number, smooth: boolean) => {
-      const rail = scrubberRef.current;
-      const scroller = scrollerRef.current;
-      if (!rail || !scroller) return;
-      const rect = rail.getBoundingClientRect();
-      if (rect.height <= 0) return;
-      const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-      liveFollowRef.current = false;
-      setLiveFollow(false);
-      scroller.scrollTo({
-        top: ratio * maxScroll,
-        behavior:
-          smooth && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-            ? "smooth"
-            : "auto",
-      });
-      if (filteredEvents.length > 0) {
-        const idx = Math.min(
-          filteredEvents.length - 1,
-          Math.max(0, Math.round(ratio * (filteredEvents.length - 1)))
-        );
-        const ev = filteredEvents[idx];
-        if (ev) setScrubTimeLabel(formatClockFromMs(ev.timestampMs));
-      }
-    },
-    [filteredEvents]
-  );
-
-  const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    draggingScrubRef.current = true;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    scrubToClientY(e.clientY, true);
-  };
-
-  const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingScrubRef.current) return;
-    scrubToClientY(e.clientY, false);
-  };
-
-  const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingScrubRef.current) return;
-    draggingScrubRef.current = false;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {}
-    setScrubTimeLabel(null);
-  };
+  const handleScrub = useCallback(() => {
+    liveFollowRef.current = false;
+    setLiveFollow(false);
+  }, []);
 
   const handleResumeLive = () => {
     liveFollowRef.current = true;
@@ -999,30 +1100,6 @@ export function TimelineView({
       ).length,
     [timeline?.events]
   );
-
-  // Scrubber minimap blips distributed across timeline index so dense clusters stay readable
-  const scrubberBlips = useMemo(() => {
-    if (filteredEvents.length === 0) return [];
-    const maxBlips = 140;
-    const step = Math.max(1, Math.ceil(filteredEvents.length / maxBlips));
-    const blips: Array<{
-      id: string;
-      pct: number;
-      lab: string;
-      kind: TimelineEvent["kind"];
-    }> = [];
-    const denom = Math.max(1, filteredEvents.length - 1);
-    for (let i = 0; i < filteredEvents.length; i += step) {
-      const ev = filteredEvents[i]!;
-      blips.push({
-        id: ev.id,
-        pct: (i / denom) * 100,
-        lab: ev.provider,
-        kind: ev.kind,
-      });
-    }
-    return blips;
-  }, [filteredEvents]);
 
   const swimlaneGridStyle = useMemo<React.CSSProperties | undefined>(() => {
     if (!useSwimlanes) return undefined;
@@ -1411,54 +1488,27 @@ export function TimelineView({
                         }
 
                         const ev = row.event;
-                        const isFullSpan =
-                          ev.kind === "human-prompt" ||
-                          ev.kind === "subagent-prompt" ||
-                          ev.kind === "agent-prompt" ||
-                          ev.kind === "inter-agent";
                         const laneIdx = laneIndexMap.get(ev.sessionId) ?? 0;
+                        const gridColumn = !useSwimlanes
+                          ? undefined
+                          : isFullSpanEvent(ev)
+                            ? `2 / ${lanes.length + 2}`
+                            : `${laneIdx + 2} / ${laneIdx + 3}`;
 
                         return (
-                          <div
+                          <TimelineEventRow
                             key={ev.id}
-                            className={`tl-event-row${isFullSpan ? " is-full-span" : ""}`}
-                            style={swimlaneGridStyle}
-                          >
-                            <div className="tl-time-cell">
-                              <span
-                                className={`tl-time-node${ev.kind === "human-prompt" ? " is-human" : ""}`}
-                                data-lab={
-                                  ev.kind === "human-prompt" ? undefined : ev.provider
-                                }
-                                aria-hidden="true"
-                              />
-                              <time className="tl-time-text">
-                                {formatClockFromMs(ev.timestampMs)}
-                              </time>
-                            </div>
-
-                            <div
-                              className="tl-card-cell"
-                              style={
-                                useSwimlanes
-                                  ? isFullSpan
-                                    ? { gridColumn: `2 / ${lanes.length + 2}` }
-                                    : { gridColumn: `${laneIdx + 2} / ${laneIdx + 3}` }
-                                  : undefined
-                              }
-                            >
-                              <TimelineCard
-                                event={ev}
-                                workerName={sessionById.get(ev.sessionId)?.agentName}
-                                zoom={zoom}
-                                pinned={pinnedIds.has(ev.id)}
-                                isNew={newEventIds.has(ev.id)}
-                                onTogglePin={handleTogglePin}
-                                onHoverChange={handleCardHoverChange}
-                                onOpenSession={onOpenSingleSession}
-                              />
-                            </div>
-                          </div>
+                            event={ev}
+                            gridStyle={swimlaneGridStyle}
+                            gridColumn={gridColumn}
+                            workerName={sessionById.get(ev.sessionId)?.agentName}
+                            zoom={zoom}
+                            pinned={pinnedIds.has(ev.id)}
+                            isNew={newEventIds.has(ev.id)}
+                            onTogglePin={handleTogglePin}
+                            onHoverChange={handleCardHoverChange}
+                            onOpenSession={onOpenSingleSession}
+                          />
                         );
                       })}
                     </div>
@@ -1480,41 +1530,14 @@ export function TimelineView({
 
             {/* Interactive Right-Edge Time Scrubber / Minimap Rail */}
             {filteredEvents.length > 0 && (
-              <div
-                className="tl-scrubber"
-                ref={scrubberRef}
-                role="slider"
-                aria-label="Timeline time scrubber"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(scrollThumb.topPct)}
-                tabIndex={0}
-                onPointerDown={handleScrubPointerDown}
-                onPointerMove={handleScrubPointerMove}
-                onPointerUp={handleScrubPointerUp}
-                onPointerCancel={handleScrubPointerUp}
-              >
-                <div className="tl-scrubber-track">
-                  {scrubberBlips.map((b) => (
-                    <span
-                      key={b.id}
-                      className={`tl-scrub-blip${b.kind === "human-prompt" ? " is-human" : ""}${b.kind === "agent-prompt" || b.kind === "inter-agent" ? " is-inter" : ""}`}
-                      data-lab={b.kind === "human-prompt" ? undefined : b.lab}
-                      style={{ top: `${b.pct}%` }}
-                    />
-                  ))}
-                  <div
-                    className="tl-scrub-thumb"
-                    style={{
-                      top: `${scrollThumb.topPct}%`,
-                      height: `${scrollThumb.heightPct}%`,
-                    }}
-                  />
-                </div>
-                {scrubTimeLabel && (
-                  <div className="tl-scrub-tooltip">{scrubTimeLabel}</div>
-                )}
-              </div>
+              <TimelineScrubber
+                events={filteredEvents}
+                rowCount={rows.length}
+                zoom={zoom}
+                containerWidth={containerWidth}
+                scrollerRef={scrollerRef}
+                onScrub={handleScrub}
+              />
             )}
           </>
         )}

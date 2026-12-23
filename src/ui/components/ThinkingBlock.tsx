@@ -18,7 +18,7 @@ interface ThinkingBlockProps {
   onSelectSignalKind?: (kind: SignalKind) => void;
 }
 
-export function ThinkingBlock({
+export const ThinkingBlock = React.memo(function ThinkingBlock({
   item,
   turnNumber,
   provider,
@@ -122,4 +122,4 @@ export function ThinkingBlock({
       </div>
     </article>
   );
-}
+});
