@@ -193,11 +193,11 @@ function stripSystemReminders(text: string): string {
   return text.replace(SYSTEM_REMINDER_RE, "").trim();
 }
 
-function unwrapTeammateMessage(text: string): string {
-  const m = /^<teammate-message\b[^>]*>([\s\S]*?)<\/teammate-message>$/i.exec(
+function unwrapAgentMessage(text: string): string {
+  const m = /^<(teammate|agent)-message\b[^>]*>([\s\S]*?)<\/\1-message>$/i.exec(
     text.trim(),
   );
-  if (m && m[1]?.trim()) return m[1].trim();
+  if (m && m[2]?.trim()) return m[2].trim();
   return text;
 }
 
@@ -269,7 +269,10 @@ function isRelevantClaudeLine(line: string, needCwd: boolean): boolean {
     return false;
   }
   if (head.includes('"attachment"')) {
-    return needCwd && line.includes('"cwd"');
+    return (
+      line.slice(0, 400).includes('"queued_command"') ||
+      (needCwd && line.includes('"cwd"'))
+    );
   }
   const tail = line.length > 360 ? line.slice(-220) : "";
   const probe = tail ? `${head} ${tail}` : line;
@@ -460,23 +463,33 @@ function applyClaudeLines(
       continue;
     }
 
-    if (type === "user") {
+    // A prompt that arrives while the agent works is stored as a "queued_command"
+    // attachment, and no "user" record repeats it.
+    const attachment = record.attachment as Record<string, unknown> | undefined;
+    const queued =
+      type === "attachment" && attachment?.type === "queued_command"
+        ? attachment
+        : undefined;
+    if (type === "user" || queued) {
       const msg = record.message as Record<string, unknown> | undefined;
-      if (!msg || typeof msg !== "object") continue;
-      const content = msg.content;
-      const isMeta = record.isMeta === true;
+      if (!queued && (!msg || typeof msg !== "object")) continue;
+      const content = queued ? queued.prompt : msg!.content;
+      const isMeta = record.isMeta === true || queued?.isMeta === true;
       const isSidechain = record.isSidechain === true;
       const effectiveSubagentId =
         subagentId ||
         (typeof record.agentId === "string" && record.agentId.trim()
           ? record.agentId.trim()
           : undefined);
+      const rawOrigin = queued ? queued.origin : record.origin;
       const originObj =
-        record.origin && typeof record.origin === "object"
-          ? (record.origin as Record<string, unknown>)
+        rawOrigin && typeof rawOrigin === "object"
+          ? (rawOrigin as Record<string, unknown>)
           : undefined;
       const originKindHint =
         typeof originObj?.kind === "string" ? originObj.kind : undefined;
+      const isFromAgent =
+        originKindHint === "peer" || originKindHint === "coordinator";
       const isSub = Boolean(effectiveSubagentId) || isSidechain;
 
       const emitUserText = (
@@ -516,11 +529,11 @@ function applyClaudeLines(
         const stripped = stripSystemReminders(rawPiece);
         if (!stripped) return;
         // Skip noisy non-orchestration isMeta payloads (e.g. image dimension hints)
-        if (metaFlag && !INTER_AGENT_REMINDER_RE.test(stripped)) {
+        if (metaFlag && !isFromAgent && !INTER_AGENT_REMINDER_RE.test(stripped)) {
           return;
         }
         const cmdNorm = normalizeClaudeCommandEnvelope(
-          unwrapTeammateMessage(stripped),
+          unwrapAgentMessage(stripped),
         );
         const displayText = cmdNorm.text;
         if (!displayText) return;

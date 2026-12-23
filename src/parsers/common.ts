@@ -965,6 +965,7 @@ export function classifyPromptOrigin(params: {
 
   // 8. Subagent orchestration reminders (`SubagentHandback`, active teammate roster)
   if (
+    params.originKindHint === "coordinator" ||
     /\bSubagentHandback\b/.test(combined) ||
     /Other agents active in this session,\s*addressable via SendMessage/i.test(combined) ||
     /The coordinator sent a message while you were working/i.test(combined)
@@ -1024,8 +1025,11 @@ export function classifyPromptOrigin(params: {
     };
   }
 
-  // 10. Known cross-agent orchestration briefs shared with corpus-warehouse/v2/build/humanRules.py
+  // 10. Peer messages and known cross-agent orchestration briefs shared with corpus-warehouse/v2/build/humanRules.py
+  const peerSender = /^\s*<agent-message\b[^>]*\bfrom="([^"]+)"/i.exec(combined)?.[1];
   if (
+    params.originKindHint === "peer" ||
+    peerSender ||
     /^\s*(?:Main (?:Codex|Claude|Antigravity|Gemini) clarification|Another (?:Claude|Codex|agent) session sent a message|This came from another (?:Claude|Codex) session|Companion check:|ROLE:|AUDIT (?:RESULT|REQUEST)\b|\[(?:companion-audit|shepherd|sidecar|supervisor lane)[^\]]*\]|IMPORTANT: You are running in non-interactive --print mode|A previous agent produced the plan below|You are (?:the )?(?:editor|reviewer|verifier|worker) named\b)/i.test(
       params.text,
     ) ||
@@ -1036,7 +1040,11 @@ export function classifyPromptOrigin(params: {
       ...(params.isSubagent && hintLabel ? { subagentLabel: hintLabel } : {}),
       interAgent: {
         channel: params.isSubagent ? "subagent" : "peer",
-        fromAgent: params.fromAgentHint || extractLabNameFromText(combined) || "agent",
+        fromAgent:
+          params.fromAgentHint ||
+          peerSender ||
+          extractLabNameFromText(combined) ||
+          "agent",
         toAgent: target,
         summary,
       },

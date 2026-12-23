@@ -1,0 +1,110 @@
+// All session files in this test are constructed by hand. None come from a real session.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { listSessions, readSession, type ParserRoots } from "../../src/parsers/index.ts";
+import type { Provider, SessionDetail } from "../../src/shared/types.ts";
+
+let tmpRoot = "";
+let roots: Required<ParserRoots>;
+
+function writeJsonl(filePath: string, records: unknown[]): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, records.map((r) => `${JSON.stringify(r)}\n`).join(""));
+}
+
+async function openSession(filePath: string, provider: Provider): Promise<SessionDetail> {
+  const sessions = await listSessions({ roots, provider, includeSubagents: true });
+  const summary = sessions.find((s) => s.filePath === filePath)!;
+  return (await readSession(summary.id, { roots }))!;
+}
+
+beforeAll(() => {
+  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "trace-companion-correct-"));
+  roots = {
+    claudeDir: path.join(tmpRoot, "claude"),
+    codexDir: path.join(tmpRoot, "codex"),
+    agyDir: path.join(tmpRoot, "agy"),
+    grokDir: path.join(tmpRoot, "grok"),
+    teamupDir: path.join(tmpRoot, "teamup"),
+  };
+  for (const dir of Object.values(roots)) fs.mkdirSync(dir, { recursive: true });
+});
+
+afterAll(() => {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+describe("Claude prompts that arrive while the agent works", () => {
+  function queued(second: number, attachment: Record<string, unknown>) {
+    return {
+      parentUuid: "constructed-parent",
+      isSidechain: false,
+      attachment: { type: "queued_command", ...attachment },
+      type: "attachment",
+      timestamp: `2026-12-06T10:00:${String(second).padStart(2, "0")}.000Z`,
+      cwd: "/home/alice/projects/demo",
+    };
+  }
+
+  test("shows queued prompts, peer messages, and task notifications in file order", async () => {
+    const file = path.join(roots.claudeDir, "-home-alice-projects-demo", "queued-1.jsonl");
+    writeJsonl(file, [
+      {
+        type: "user",
+        timestamp: "2026-12-06T10:00:00.000Z",
+        message: { role: "user", content: "/plan the demo" },
+      },
+      queued(1, {
+        prompt: "Also check the tests.",
+        commandMode: "prompt",
+        origin: { kind: "human" },
+      }),
+      queued(2, {
+        prompt: [{ type: "text", text: "Here is a constructed picture." }, { type: "image" }],
+        commandMode: "prompt",
+        origin: { kind: "human" },
+      }),
+      queued(3, {
+        prompt: '<agent-message from="reviewer">The review is done.</agent-message>',
+        commandMode: "prompt",
+        origin: { kind: "peer", from: "reviewer" },
+        isMeta: true,
+      }),
+      queued(4, {
+        prompt: "Please stop after this step.",
+        origin: { kind: "coordinator" },
+        isMeta: true,
+      }),
+      queued(5, {
+        prompt: "<task-notification><task-id>bg-7</task-id></task-notification>",
+        commandMode: "task-notification",
+      }),
+      { type: "attachment", attachment: { type: "task_reminder", content: "queued_command" } },
+      {
+        type: "assistant",
+        timestamp: "2026-12-06T10:00:09.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+      },
+    ]);
+
+    const detail = await openSession(file, "claude");
+    const prompts = detail.items.filter((i) => i.kind === "user");
+    expect(prompts.map((i) => [i.text, i.origin, i.interAgent?.fromAgent])).toEqual([
+      ["/plan the demo", "human", undefined],
+      ["Also check the tests.", "human", undefined],
+      ["Here is a constructed picture.", "human", undefined],
+      ["The review is done.", "agent", "reviewer"],
+      ["Please stop after this step.", "subagent", "coordinator"],
+      [
+        "<task-notification><task-id>bg-7</task-id></task-notification>",
+        "subagent",
+        "task:bg-7",
+      ],
+    ]);
+    expect(prompts[1]!.timestamp).toBe("2026-12-06T10:00:01.000Z");
+    expect(detail.items.at(-1)!.text).toBe("Done.");
+    expect(new Set(detail.items.map((i) => i.id)).size).toBe(detail.items.length);
+  });
+});
