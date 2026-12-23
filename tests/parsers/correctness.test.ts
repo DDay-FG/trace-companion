@@ -167,4 +167,29 @@ describe("Antigravity transcripts", () => {
     expect(tools.map((t) => t.outputPreview)).toEqual(["First output", "Second output"]);
     expect(new Set(tools.map((t) => t.id)).size).toBe(2);
   });
+
+  test("shows ERROR_MESSAGE records", async () => {
+    const file = agyFile("brain-error-1");
+    writeJsonl(file, [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2026-12-06T11:10:00.000Z",
+        content: "<USER_REQUEST>Constructed request</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        source: "SYSTEM",
+        type: "ERROR_MESSAGE",
+        status: "DONE",
+        error: "Constructed error: the model could not be reached.",
+        created_at: "2026-12-06T11:10:01.000Z",
+      },
+    ]);
+    const { items } = await openSession(file, "agy");
+    expect(items.map((i) => [i.kind, i.text])).toEqual([
+      ["user", "Constructed request"],
+      ["system", "Constructed error: the model could not be reached."],
+    ]);
+  });
 });

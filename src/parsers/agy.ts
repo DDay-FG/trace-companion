@@ -979,17 +979,19 @@ function applyAgyLines(
       continue;
     }
 
-    if (type === "GENERIC") {
+    if (type === "GENERIC" || type === "ERROR_MESSAGE") {
       const content = typeof record.content === "string" ? record.content : "";
       const errorStr = typeof record.error === "string" ? record.error : "";
-      const isError = record.status === "ERROR" || Boolean(errorStr);
+      const isError =
+        type === "ERROR_MESSAGE" || record.status === "ERROR" || Boolean(errorStr);
       const combined = errorStr
         ? content
           ? `${errorStr}\n${content}`
           : errorStr
         : content;
 
-      if (state.pendingToolQueue.length > 0) {
+      // An ERROR_MESSAGE is about the session. It is not the result of a pending tool.
+      if (type === "GENERIC" && state.pendingToolQueue.length > 0) {
         const idx = state.pendingToolQueue.shift()!;
         const targetItem = state.items[idx];
         const subName = state.invokedSubagentNames.get(idx);
