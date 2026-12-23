@@ -21,7 +21,7 @@ import {
   type ServerDataSource,
   type TraceCompanionServer,
 } from "../../src/server/index.ts";
-import { buildTimeline } from "../../src/server/timeline.ts";
+import { buildTimeline, TimelineStreamManager } from "../../src/server/timeline.ts";
 
 type SseEvent = {
   event: string;
@@ -915,5 +915,46 @@ describe("timeline builder and endpoints", () => {
     await new Promise((r) => setTimeout(r, 80));
     expect(server.timelineStreamManager.activeCount).toBe(0);
     expect(server.timelineStreamManager.watchedFileCount).toBe(0);
+  });
+
+  test("a lane stops showing as active when its file stops changing", async () => {
+    const file = join(createTempDir(), "constructed.jsonl");
+    writeFileSync(file, "{}\n");
+    let isActive = true;
+    const manager = new TimelineStreamManager({
+      throttleMs: 5,
+      pollIntervalMs: 10,
+      activityRecheckMs: 30,
+    });
+    const abort = new AbortController();
+    const response = await manager.createStreamResponse(
+      new Request("http://127.0.0.1/api/timeline/stream", { signal: abort.signal }),
+      ["claude:constructed"],
+      { enabled: false },
+      {
+        listSessions: () => [],
+        readSession: (id) => ({
+          summary: makeSummary({ id, provider: "claude", isActive }),
+          items: [],
+          subagents: [],
+          linkedRuns: [],
+          byteOffset: 3,
+        }),
+        resolveWatchPath: () => file,
+      },
+    );
+    const reader = response.body!.getReader();
+    const nextLaneState = async () => {
+      const { value } = await reader.read();
+      const data = /^data: (.*)$/m.exec(new TextDecoder().decode(value))![1]!;
+      return (JSON.parse(data) as TimelineResponse).lanes[0]!.isActive;
+    };
+    expect(await nextLaneState()).toBe(true);
+    // Let the file watcher report the new file first, so only the clock can cause the update.
+    await Bun.sleep(300);
+    isActive = false;
+    expect(await Promise.race([nextLaneState(), Bun.sleep(1000).then(() => "no update")])).toBe(false);
+    abort.abort();
+    expect(manager.activeCount).toBe(0);
   });
 });
