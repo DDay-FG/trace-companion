@@ -87,6 +87,7 @@ type AgyParseState = {
   sawCoordinatorSwarmControl: boolean;
   sawUserInputBeforeParentMessage: boolean;
   lastToolWasSwarmWait: boolean;
+  itemIds: Set<string>;
   model?: string;
   project?: string;
   cwd?: string;
@@ -642,6 +643,14 @@ function applyAgyLines(
       : undefined;
 
   const pushNew = (item: TraceItem): number => {
+    // A transcript can start its step numbers again, so the same id can come back.
+    const baseId = item.id;
+    const baseToolId = item.tool?.id;
+    for (let n = 2; state.itemIds.has(item.id); n++) {
+      item.id = `${baseId}~${n}`;
+      if (item.tool) item.tool.id = `${baseToolId}~${n}`;
+    }
+    state.itemIds.add(item.id);
     const idx = state.items.length;
     state.items.push(item);
     touched.push(item);
@@ -1083,6 +1092,7 @@ function ensureAgyState(
       sawCoordinatorSwarmControl: false,
       sawUserInputBeforeParentMessage: false,
       lastToolWasSwarmWait: false,
+      itemIds: new Set(),
     };
   }
 
@@ -1098,6 +1108,7 @@ function ensureAgyState(
       state.sawCoordinatorSwarmControl = false;
       state.sawUserInputBeforeParentMessage = false;
       state.lastToolWasSwarmWait = false;
+      state.itemIds.clear();
       state.lineIndex = 0;
     }
     applyAgyLines(state, chunk.lines, swarmIndex);
@@ -1664,6 +1675,7 @@ export function readAgyIncremental(
       sawCoordinatorSwarmControl: false,
       sawUserInputBeforeParentMessage: false,
       lastToolWasSwarmWait: false,
+      itemIds: new Set(),
     };
     if (fromByteOffset > 0 && fromByteOffset <= st.size) {
       const prefixBuf = Buffer.allocUnsafe(fromByteOffset);

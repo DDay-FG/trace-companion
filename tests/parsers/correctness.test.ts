@@ -127,3 +127,44 @@ describe("Claude prompts that arrive while the agent works", () => {
     expect(new Set(detail.items.map((i) => i.id)).size).toBe(detail.items.length);
   });
 });
+
+describe("Antigravity transcripts", () => {
+  function agyFile(brainId: string): string {
+    return path.join(roots.agyDir, brainId, ".system_generated", "logs", "transcript_full.jsonl");
+  }
+
+  test("items keep separate ids when step numbers start again", async () => {
+    const file = agyFile("brain-repeat-1");
+    const turn = (step: number, second: number, label: string) => [
+      {
+        step_index: step,
+        type: "USER_INPUT",
+        created_at: `2026-12-06T11:00:0${second}.000Z`,
+        content: `<USER_REQUEST>${label} request</USER_REQUEST>`,
+      },
+      {
+        step_index: step + 1,
+        type: "PLANNER_RESPONSE",
+        created_at: `2026-12-06T11:00:0${second + 1}.000Z`,
+        thinking: `${label} thinking`,
+        content: `${label} answer`,
+        tool_calls: [{ name: "run_command", args: { CommandLine: `echo ${label}` } }],
+      },
+      {
+        step_index: step + 2,
+        type: "GENERIC",
+        created_at: `2026-12-06T11:00:0${second + 2}.000Z`,
+        content: `${label} output`,
+      },
+    ];
+    writeJsonl(file, [...turn(0, 0, "First"), ...turn(0, 3, "Second")]);
+
+    const { items } = await openSession(file, "agy");
+    expect(items).toHaveLength(8);
+    expect(new Set(items.map((i) => i.id)).size).toBe(8);
+    expect(items.slice(0, 2).map((i) => i.id)).toEqual(["agy-0-user", "agy-1-think"]);
+    const tools = items.filter((i) => i.kind === "tool").map((i) => i.tool!);
+    expect(tools.map((t) => t.outputPreview)).toEqual(["First output", "Second output"]);
+    expect(new Set(tools.map((t) => t.id)).size).toBe(2);
+  });
+});
