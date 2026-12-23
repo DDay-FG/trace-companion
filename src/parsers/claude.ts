@@ -553,7 +553,11 @@ function applyClaudeLines(
           if (isFirst) {
             state.firstUserPrompt = displayText;
             state.firstPromptWasCommand = cmdNorm.isSlashCommand;
-          } else if (state.firstPromptWasCommand && !cmdNorm.isSlashCommand) {
+          } else if (
+            state.firstPromptWasCommand &&
+            !cmdNorm.isSlashCommand &&
+            (isSub || classified.origin === "human")
+          ) {
             state.firstUserPrompt = displayText;
             state.firstPromptWasCommand = false;
           }

@@ -36,6 +36,25 @@ afterAll(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
+describe("Claude session titles", () => {
+  test("a task notification does not replace the human request after a slash command", async () => {
+    const file = path.join(roots.claudeDir, "-home-alice-projects-demo", "title-1.jsonl");
+    const user = (second: number, content: string) => ({
+      type: "user",
+      timestamp: `2026-12-06T09:00:0${second}.000Z`,
+      message: { role: "user", content },
+    });
+    writeJsonl(file, [
+      user(0, "<command-name>/model</command-name><command-args></command-args>"),
+      user(1, "<task-notification><task-id>bg-1</task-id>Constructed worker is done</task-notification>"),
+      user(2, "Fix the constructed bug."),
+      user(3, "Then write a test."),
+    ]);
+    const detail = await openSession(file, "claude");
+    expect(detail.summary.title).toBe("Fix the constructed bug.");
+  });
+});
+
 describe("Claude prompts that arrive while the agent works", () => {
   function queued(second: number, attachment: Record<string, unknown>) {
     return {
