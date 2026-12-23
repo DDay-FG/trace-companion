@@ -1827,18 +1827,10 @@ html.glass-mode:not(.native-glass)[data-theme="light"] {
   min-width: 0;
 }
 
-.trace-shell.is-compact .trace-scroller {
-  padding: 16px 16px 64px;
-}
-
 .trace-measure {
   max-width: 72ch;
   margin: 0 auto;
   min-width: 0;
-}
-
-.trace-measure.is-compact {
-  max-width: 64ch;
 }
 
 .trace-feed {
@@ -2018,11 +2010,6 @@ html.glass-mode:not(.native-glass)[data-theme="light"] {
   word-break: break-word;
   overflow-wrap: anywhere;
   text-wrap: pretty;
-}
-
-.trace-shell.is-compact .thinking-prose {
-  font-size: 14.5px;
-  line-height: 1.58;
 }
 
 .signal-mark {

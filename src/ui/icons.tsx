@@ -290,26 +290,6 @@ export function MoonIcon({ size = 14, className }: IconProps) {
   );
 }
 
-export function ColumnsIcon({ size = 13, className }: IconProps) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.45"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-    >
-      <rect x="1.75" y="2.5" width="12.5" height="11" rx="1.75" />
-      <line x1="8" y1="2.5" x2="8" y2="13.5" />
-    </svg>
-  );
-}
-
 export function TimelineIcon({ size = 13, className }: IconProps) {
   return (
     <svg

@@ -56,14 +56,11 @@ interface TraceStreamProps {
   onOpenSwarmTimeline?: (coordinatorId: string) => void;
   parentContext?: ParentSubagentContext | null;
   onReturnToLead?: () => void;
-  compact?: boolean;
-  viewFilter?: ViewFilter;
-  onChangeViewFilter?: (f: ViewFilter) => void;
-  signalKindFilter?: SignalKind | null;
-  onChangeSignalKindFilter?: (k: SignalKind | null) => void;
+  viewFilter: ViewFilter;
+  onChangeViewFilter: (f: ViewFilter) => void;
+  signalKindFilter: SignalKind | null;
+  onChangeSignalKindFilter: (k: SignalKind | null) => void;
   navCommand?: NavCommand | null;
-  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
-  onScrollRatio?: (ratio: number) => void;
 }
 
 const PromptBlock = React.memo(function PromptBlock({
@@ -282,25 +279,13 @@ export function TraceStream({
   onOpenSwarmTimeline,
   parentContext,
   onReturnToLead,
-  compact = false,
-  viewFilter: controlledFilter,
-  onChangeViewFilter,
-  signalKindFilter: controlledSignalKind,
-  onChangeSignalKindFilter,
+  viewFilter,
+  onChangeViewFilter: setViewFilter,
+  signalKindFilter,
+  onChangeSignalKindFilter: setSignalKindFilter,
   navCommand,
-  scrollContainerRef,
-  onScrollRatio,
 }: TraceStreamProps) {
-  const [internalFilter, setInternalFilter] = useState<ViewFilter>("all");
-  const [internalSignalKind, setInternalSignalKind] = useState<SignalKind | null>(null);
-  const viewFilter = controlledFilter ?? internalFilter;
-  const setViewFilter = onChangeViewFilter ?? setInternalFilter;
-  const signalKindFilter =
-    controlledSignalKind !== undefined ? controlledSignalKind : internalSignalKind;
-  const setSignalKindFilter = onChangeSignalKindFilter ?? setInternalSignalKind;
-
-  const internalScrollRef = useRef<HTMLDivElement | null>(null);
-  const scrollerRef = scrollContainerRef ?? internalScrollRef;
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
 
   const [autoFollow, setAutoFollow] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -323,7 +308,7 @@ export function TraceStream({
         scrollerRef.current.scrollTop = 0;
       }
     }
-  }, [detail?.summary.id, detail?.items.length, scrollerRef]);
+  }, [detail?.summary.id, detail?.items.length]);
 
   const signalCounts = useMemo(() => {
     const counts: Record<SignalKind, number> = {
@@ -417,7 +402,7 @@ export function TraceStream({
       }
     }
     prevItemCountRef.current = count;
-  }, [detail?.items.length, autoFollow, scrollerRef]);
+  }, [detail?.items.length, autoFollow]);
 
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
@@ -431,10 +416,7 @@ export function TraceStream({
     } else if (!atBottom && autoFollow && maxScroll > 140) {
       setAutoFollow(false);
     }
-    if (onScrollRatio && maxScroll > 0) {
-      onScrollRatio(el.scrollTop / maxScroll);
-    }
-  }, [autoFollow, onScrollRatio, scrollerRef]);
+  }, [autoFollow]);
 
   const jumpToBottom = useCallback(() => {
     const el = scrollerRef.current;
@@ -447,7 +429,7 @@ export function TraceStream({
         ? "auto"
         : "smooth",
     });
-  }, [scrollerRef]);
+  }, []);
 
   const lastHandledSeqRef = useRef<number>(0);
   useEffect(() => {
@@ -509,7 +491,7 @@ export function TraceStream({
         node.scrollIntoView({ block: "center", behavior: "instant" });
       }
     }
-  }, [navCommand, visibleThinkingIds, visibleSignalKeys, focusedThinkingId, activeSignalKey, scrollerRef]);
+  }, [navCommand, visibleThinkingIds, visibleSignalKeys, focusedThinkingId, activeSignalKey]);
 
   const handleToggleSignalKind = useCallback(
     (kind: SignalKind) => {
@@ -522,7 +504,7 @@ export function TraceStream({
     return (
       <div className="trace-shell">
         <div className="trace-scroller">
-          <div className={`trace-measure${compact ? " is-compact" : ""}`}>
+          <div className="trace-measure">
             <div className="trace-loading" aria-busy="true">
               <div className="skeleton-line skeleton-title" />
               <div className="skeleton-line skeleton-meta" />
@@ -606,284 +588,282 @@ export function TraceStream({
   })();
 
   return (
-    <div className={`trace-shell${compact ? " is-compact" : ""}`}>
-      {!compact && (
-        <div className="session-header">
-          <div className="session-header-inner">
-            {isSubagentView && (onReturnToLead || summary.parentSessionId) && (
-              <div className="breadcrumb-row">
+    <div className="trace-shell">
+      <div className="session-header">
+        <div className="session-header-inner">
+          {isSubagentView && (onReturnToLead || summary.parentSessionId) && (
+            <div className="breadcrumb-row">
+              <button
+                type="button"
+                className="breadcrumb-back"
+                onClick={() => {
+                  if (onReturnToLead) {
+                    onReturnToLead();
+                  } else if (summary.parentSessionId && onSelectSessionId) {
+                    onSelectSessionId(summary.parentSessionId, false);
+                  }
+                }}
+              >
+                <ArrowLeftIcon size={12} />
+                <span>Back to lead</span>
+              </button>
+              <span className="meta-middot" aria-hidden="true">·</span>
+              <span className="breadcrumb-current">
+                {summary.agentName ? `Worker ${summary.agentName}` : "Subagent trace"}
+              </span>
+            </div>
+          )}
+
+          <h1 className="session-title">
+            <LabHighlightedText text={displayTitle} />
+          </h1>
+
+          <div className="session-meta-row">
+            <span className="lab-tag" data-lab={summary.provider}>
+              {formatProviderTag(summary.provider)}
+            </span>
+            {summary.model && (
+              <>
+                <span className="meta-middot" aria-hidden="true">·</span>
+                <span className="meta-mono">{summary.model}</span>
+              </>
+            )}
+            <span className="meta-middot meta-hide-narrow" aria-hidden="true">·</span>
+            <span
+              className="meta-project meta-hide-narrow"
+              title={summary.cwd || summary.project}
+            >
+              {shortProjectName(summary.project)}
+            </span>
+            <span className="meta-middot" aria-hidden="true">·</span>
+            <span className="meta-stat" title={`Session ${shortSessionId(summary.id)}`}>
+              {formatNumber(summary.thinkingCount)} thinking
+            </span>
+            {opaqueThinkingCount > 0 && (
+              <>
+                <span className="meta-middot" aria-hidden="true">·</span>
+                <span
+                  className="meta-stat meta-stat-withheld"
+                  title="Reasoning turns encrypted or redacted by the provider API"
+                >
+                  {formatNumber(opaqueThinkingCount)} withheld
+                </span>
+              </>
+            )}
+            {summary.toolCount > 0 && (
+              <>
+                <span className="meta-middot" aria-hidden="true">·</span>
+                <span className="meta-stat">
+                  {formatNumber(summary.toolCount)} tools
+                </span>
+              </>
+            )}
+            <span className="meta-middot" aria-hidden="true">·</span>
+            <span
+              className={`stream-status-inline stream-status-${streamStatus}${summary.isActive ? " is-live" : ""}`}
+              title={`Stream status: ${statusLabel}`}
+            >
+              <span className="stream-pill-dot" aria-hidden="true" />
+              <span>{statusLabel}</span>
+            </span>
+          </div>
+
+          {subagentsList.length > 0 && onSelectSessionId && (
+            <div className="subagent-strip" role="navigation" aria-label="Session subagents">
+              <span className="strip-label">{isSwarm ? "Swarm" : "Agents"}</span>
+              <div className="strip-items">
                 <button
                   type="button"
-                  className="breadcrumb-back"
+                  className={`strip-pill${summary.id === leadSummary.id ? " is-active" : ""}`}
                   onClick={() => {
                     if (onReturnToLead) {
                       onReturnToLead();
-                    } else if (summary.parentSessionId && onSelectSessionId) {
-                      onSelectSessionId(summary.parentSessionId, false);
+                    } else {
+                      onSelectSessionId(leadSummary.id, false);
                     }
                   }}
                 >
-                  <ArrowLeftIcon size={12} />
-                  <span>Back to lead</span>
-                </button>
-                <span className="meta-middot" aria-hidden="true">·</span>
-                <span className="breadcrumb-current">
-                  {summary.agentName ? `Worker ${summary.agentName}` : "Subagent trace"}
-                </span>
-              </div>
-            )}
-
-            <h1 className="session-title">
-              <LabHighlightedText text={displayTitle} />
-            </h1>
-
-            <div className="session-meta-row">
-              <span className="lab-tag" data-lab={summary.provider}>
-                {formatProviderTag(summary.provider)}
-              </span>
-              {summary.model && (
-                <>
-                  <span className="meta-middot" aria-hidden="true">·</span>
-                  <span className="meta-mono">{summary.model}</span>
-                </>
-              )}
-              <span className="meta-middot meta-hide-narrow" aria-hidden="true">·</span>
-              <span
-                className="meta-project meta-hide-narrow"
-                title={summary.cwd || summary.project}
-              >
-                {shortProjectName(summary.project)}
-              </span>
-              <span className="meta-middot" aria-hidden="true">·</span>
-              <span className="meta-stat" title={`Session ${shortSessionId(summary.id)}`}>
-                {formatNumber(summary.thinkingCount)} thinking
-              </span>
-              {opaqueThinkingCount > 0 && (
-                <>
-                  <span className="meta-middot" aria-hidden="true">·</span>
-                  <span
-                    className="meta-stat meta-stat-withheld"
-                    title="Reasoning turns encrypted or redacted by the provider API"
-                  >
-                    {formatNumber(opaqueThinkingCount)} withheld
-                  </span>
-                </>
-              )}
-              {summary.toolCount > 0 && (
-                <>
-                  <span className="meta-middot" aria-hidden="true">·</span>
-                  <span className="meta-stat">
-                    {formatNumber(summary.toolCount)} tools
-                  </span>
-                </>
-              )}
-              <span className="meta-middot" aria-hidden="true">·</span>
-              <span
-                className={`stream-status-inline stream-status-${streamStatus}${summary.isActive ? " is-live" : ""}`}
-                title={`Stream status: ${statusLabel}`}
-              >
-                <span className="stream-pill-dot" aria-hidden="true" />
-                <span>{statusLabel}</span>
-              </span>
-            </div>
-
-            {subagentsList.length > 0 && onSelectSessionId && (
-              <div className="subagent-strip" role="navigation" aria-label="Session subagents">
-                <span className="strip-label">{isSwarm ? "Swarm" : "Agents"}</span>
-                <div className="strip-items">
-                  <button
-                    type="button"
-                    className={`strip-pill${summary.id === leadSummary.id ? " is-active" : ""}`}
-                    onClick={() => {
-                      if (onReturnToLead) {
-                        onReturnToLead();
-                      } else {
-                        onSelectSessionId(leadSummary.id, false);
-                      }
-                    }}
-                  >
-                    {leadSummary.isActive && <span className="live-dot" aria-hidden="true" />}
-                    <span>Lead</span>
-                    {leadSummary.thinkingChars > 0 && (
-                      <span className="strip-pill-meta">
-                        {formatChars(leadSummary.thinkingChars)}
-                      </span>
-                    )}
-                  </button>
-
-                  {subagentsList.map((sub, idx) => {
-                    const isCurrent = sub.id === summary.id;
-                    const label = sub.agentName || sub.title?.trim() || `Subagent ${idx + 1}`;
-                    const isWorkerActive =
-                      sub.agentState === "working" || (!sub.agentState && sub.isActive);
-                    const isWorkerWaiting = sub.agentState === "waiting";
-                    const isWorkerEnded =
-                      sub.agentState === "killed" || sub.agentState === "stopped";
-                    const tooltip = [
-                      label,
-                      sub.agentState,
-                      sub.title && sub.title !== label ? sub.title : undefined,
-                      sub.thinkingChars > 0
-                        ? `${formatChars(sub.thinkingChars)} thinking chars`
-                        : undefined,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ");
-
-                    return (
-                      <button
-                        key={sub.id}
-                        type="button"
-                        className={`strip-pill${isCurrent ? " is-active" : ""}${isWorkerEnded ? " is-ended" : ""}`}
-                        onClick={() => onSelectSessionId(sub.id, true)}
-                        title={tooltip}
-                      >
-                        {isWorkerActive ? (
-                          <span className="live-dot" aria-hidden="true" />
-                        ) : isWorkerWaiting ? (
-                          <span className="wait-dot" aria-hidden="true" />
-                        ) : null}
-                        <span className="strip-pill-label">
-                          <LabHighlightedText text={label} />
-                        </span>
-                        {sub.thinkingChars > 0 && (
-                          <span className="strip-pill-meta">
-                            {formatChars(sub.thinkingChars)}
-                          </span>
-                        )}
-                        {sub.signalCount > 0 && (
-                          <span
-                            className="strip-signal-dot"
-                            aria-label={`${sub.signalCount} signals`}
-                          />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {onOpenSwarmTimeline && (
-                  <button
-                    type="button"
-                    className="strip-timeline-link"
-                    onClick={() => onOpenSwarmTimeline(leadSummary.id)}
-                    title={
-                      isSwarm
-                        ? "Open coordinator and swarm workers together in Timeline"
-                        : "Open lead and subagents together in Timeline"
-                    }
-                  >
-                    <TimelineIcon size={11} />
-                    <span>{isSwarm ? "Swarm timeline" : "Timeline"}</span>
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="filter-bar">
-              <div className="filter-group" role="group" aria-label="Trace filter">
-                <button
-                  type="button"
-                  className={`filter-tab${viewFilter === "all" && !signalKindFilter ? " is-active" : ""}`}
-                  onClick={() => {
-                    setViewFilter("all");
-                    setSignalKindFilter(null);
-                  }}
-                >
-                  All
-                </button>
-                <button
-                  type="button"
-                  className={`filter-tab${viewFilter === "thinking" && !signalKindFilter ? " is-active" : ""}`}
-                  onClick={() => {
-                    setViewFilter("thinking");
-                    setSignalKindFilter(null);
-                  }}
-                >
-                  Thinking
-                </button>
-                <button
-                  type="button"
-                  className={`filter-tab${viewFilter === "signals" || signalKindFilter ? " is-active" : ""}`}
-                  onClick={() => {
-                    setViewFilter("signals");
-                    setSignalKindFilter(null);
-                  }}
-                >
-                  <span>Signals</span>
-                  {totalSignals > 0 && (
-                    <span className="filter-count is-signal">{totalSignals}</span>
+                  {leadSummary.isActive && <span className="live-dot" aria-hidden="true" />}
+                  <span>Lead</span>
+                  {leadSummary.thinkingChars > 0 && (
+                    <span className="strip-pill-meta">
+                      {formatChars(leadSummary.thinkingChars)}
+                    </span>
                   )}
                 </button>
+
+                {subagentsList.map((sub, idx) => {
+                  const isCurrent = sub.id === summary.id;
+                  const label = sub.agentName || sub.title?.trim() || `Subagent ${idx + 1}`;
+                  const isWorkerActive =
+                    sub.agentState === "working" || (!sub.agentState && sub.isActive);
+                  const isWorkerWaiting = sub.agentState === "waiting";
+                  const isWorkerEnded =
+                    sub.agentState === "killed" || sub.agentState === "stopped";
+                  const tooltip = [
+                    label,
+                    sub.agentState,
+                    sub.title && sub.title !== label ? sub.title : undefined,
+                    sub.thinkingChars > 0
+                      ? `${formatChars(sub.thinkingChars)} thinking chars`
+                      : undefined,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      className={`strip-pill${isCurrent ? " is-active" : ""}${isWorkerEnded ? " is-ended" : ""}`}
+                      onClick={() => onSelectSessionId(sub.id, true)}
+                      title={tooltip}
+                    >
+                      {isWorkerActive ? (
+                        <span className="live-dot" aria-hidden="true" />
+                      ) : isWorkerWaiting ? (
+                        <span className="wait-dot" aria-hidden="true" />
+                      ) : null}
+                      <span className="strip-pill-label">
+                        <LabHighlightedText text={label} />
+                      </span>
+                      {sub.thinkingChars > 0 && (
+                        <span className="strip-pill-meta">
+                          {formatChars(sub.thinkingChars)}
+                        </span>
+                      )}
+                      {sub.signalCount > 0 && (
+                        <span
+                          className="strip-signal-dot"
+                          aria-label={`${sub.signalCount} signals`}
+                        />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
-              <div className="filter-actions">
-                {detail.linkedRuns.length > 0 && onOpenTimeline && (
-                  <button
-                    type="button"
-                    className="ghost-action"
-                    onClick={() => {
-                      const ids = [
-                        summary.id,
-                        ...detail.linkedRuns.slice(0, 3).map((r) => r.id),
-                      ];
-                      onOpenTimeline(ids);
-                    }}
-                  >
-                    <TimelineIcon size={11} />
-                    <span>Timeline ({detail.linkedRuns.length + 1})</span>
-                  </button>
-                )}
+              {onOpenSwarmTimeline && (
+                <button
+                  type="button"
+                  className="strip-timeline-link"
+                  onClick={() => onOpenSwarmTimeline(leadSummary.id)}
+                  title={
+                    isSwarm
+                      ? "Open coordinator and swarm workers together in Timeline"
+                      : "Open lead and subagents together in Timeline"
+                  }
+                >
+                  <TimelineIcon size={11} />
+                  <span>{isSwarm ? "Swarm timeline" : "Timeline"}</span>
+                </button>
+              )}
+            </div>
+          )}
 
-                {hasTools && onToggleAllTools && (
-                  <button
-                    type="button"
-                    className="ghost-action"
-                    onClick={onToggleAllTools}
-                    title="Toggle all tool rows (t)"
-                  >
-                    <span>{allToolsExpanded ? "Collapse tools" : "Expand tools"}</span>
-                    <kbd className="kbd-inline">t</kbd>
-                  </button>
+          <div className="filter-bar">
+            <div className="filter-group" role="group" aria-label="Trace filter">
+              <button
+                type="button"
+                className={`filter-tab${viewFilter === "all" && !signalKindFilter ? " is-active" : ""}`}
+                onClick={() => {
+                  setViewFilter("all");
+                  setSignalKindFilter(null);
+                }}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                className={`filter-tab${viewFilter === "thinking" && !signalKindFilter ? " is-active" : ""}`}
+                onClick={() => {
+                  setViewFilter("thinking");
+                  setSignalKindFilter(null);
+                }}
+              >
+                Thinking
+              </button>
+              <button
+                type="button"
+                className={`filter-tab${viewFilter === "signals" || signalKindFilter ? " is-active" : ""}`}
+                onClick={() => {
+                  setViewFilter("signals");
+                  setSignalKindFilter(null);
+                }}
+              >
+                <span>Signals</span>
+                {totalSignals > 0 && (
+                  <span className="filter-count is-signal">{totalSignals}</span>
                 )}
-              </div>
+              </button>
             </div>
 
-            {showSignalKindStrip && (
-              <div className="signal-strip" role="group" aria-label="Filter by signal kind">
-                <span className="strip-label">Kind</span>
-                <div className="strip-items">
-                  {SIGNAL_ORDER.map((kind) => {
-                    const count = signalCounts[kind];
-                    if (count === 0) return null;
-                    const meta = SIGNAL_META[kind];
-                    const active = signalKindFilter === kind;
-                    return (
-                      <button
-                        key={kind}
-                        type="button"
-                        className={`filter-tab filter-tab-signal${active ? " is-active" : ""}`}
-                        onClick={() => handleToggleSignalKind(kind)}
-                        title={meta.description}
-                      >
-                        <span>{meta.label}</span>
-                        <span className="filter-count">{count}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
+            <div className="filter-actions">
+              {detail.linkedRuns.length > 0 && onOpenTimeline && (
+                <button
+                  type="button"
+                  className="ghost-action"
+                  onClick={() => {
+                    const ids = [
+                      summary.id,
+                      ...detail.linkedRuns.slice(0, 3).map((r) => r.id),
+                    ];
+                    onOpenTimeline(ids);
+                  }}
+                >
+                  <TimelineIcon size={11} />
+                  <span>Timeline ({detail.linkedRuns.length + 1})</span>
+                </button>
+              )}
+
+              {hasTools && onToggleAllTools && (
+                <button
+                  type="button"
+                  className="ghost-action"
+                  onClick={onToggleAllTools}
+                  title="Toggle all tool rows (t)"
+                >
+                  <span>{allToolsExpanded ? "Collapse tools" : "Expand tools"}</span>
+                  <kbd className="kbd-inline">t</kbd>
+                </button>
+              )}
+            </div>
           </div>
+
+          {showSignalKindStrip && (
+            <div className="signal-strip" role="group" aria-label="Filter by signal kind">
+              <span className="strip-label">Kind</span>
+              <div className="strip-items">
+                {SIGNAL_ORDER.map((kind) => {
+                  const count = signalCounts[kind];
+                  if (count === 0) return null;
+                  const meta = SIGNAL_META[kind];
+                  const active = signalKindFilter === kind;
+                  return (
+                    <button
+                      key={kind}
+                      type="button"
+                      className={`filter-tab filter-tab-signal${active ? " is-active" : ""}`}
+                      onClick={() => handleToggleSignalKind(kind)}
+                      title={meta.description}
+                    >
+                      <span>{meta.label}</span>
+                      <span className="filter-count">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
-      )}
+      </div>
 
       <div
         className="trace-scroller"
         ref={scrollerRef}
         onScroll={handleScroll}
       >
-        <div className={`trace-measure${compact ? " is-compact" : ""}`}>
+        <div className="trace-measure">
           {visibleItems.length === 0 ? (
             <div className="trace-empty-inline">
               <p className="trace-empty-title">

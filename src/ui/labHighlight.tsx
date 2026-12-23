@@ -2,46 +2,6 @@ import React from "react";
 import type { Provider, SignalMatch } from "../shared/types.ts";
 import { buildHighlightedSegments, SIGNAL_META } from "./format.ts";
 
-export interface LabColorInfo {
-  id: Provider;
-  displayName: string;
-  monoTag: string;
-  accentHex: string;
-}
-
-export const LAB_INFO: Record<Provider, LabColorInfo> = {
-  claude: {
-    id: "claude",
-    displayName: "Claude",
-    monoTag: "CLAUDE",
-    accentHex: "#D97757",
-  },
-  codex: {
-    id: "codex",
-    displayName: "Codex",
-    monoTag: "CODEX",
-    accentHex: "#3D9A7E",
-  },
-  agy: {
-    id: "agy",
-    displayName: "Gemini",
-    monoTag: "AGY",
-    accentHex: "#5B8EC9",
-  },
-  grok: {
-    id: "grok",
-    displayName: "Grok",
-    monoTag: "GROK",
-    accentHex: "#9484BE",
-  },
-  teamup: {
-    id: "teamup",
-    displayName: "teamup",
-    monoTag: "TEAMUP",
-    accentHex: "#CF1041",
-  },
-};
-
 // Multi-word phrases first so "Claude Code" and "Grok Bot" highlight as one token.
 const LAB_MENTION_RE =
   /\b(Claude\s+Code|Claude|Anthropic|Opus|Sonnet|Haiku|ChatGPT|OpenAI|Codex|GPT(?:-[0-9]+(?:\.[0-9]+)?[a-zA-Z0-9-]*)?|Antigravity|DeepMind|Gemini|Agy|Grok(?:\s*bot)?|xAI|teamup)\b/gi;

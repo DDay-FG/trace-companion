@@ -130,14 +130,6 @@ function redactToolWithCompiled(
   };
 }
 
-export function redactToolEvent(
-  tool: ToolEvent,
-  options?: RedactionOptions,
-): ToolEvent {
-  if (!options?.enabled) return tool;
-  return redactToolWithCompiled(tool, compileCustomTerms(options.customTerms));
-}
-
 function redactInterAgentWithCompiled(
   meta: InterAgentMeta,
   customRe: RegExp | null,

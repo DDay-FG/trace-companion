@@ -88,28 +88,6 @@ export async function fetchSessionDetail(
   return (await res.json()) as SessionDetail;
 }
 
-export async function fetchCompareSessions(opts: {
-  ids?: string[];
-  cameraSafe: boolean;
-  blurTerms: string;
-  signal?: AbortSignal;
-}): Promise<SessionDetail[]> {
-  const params = new URLSearchParams();
-  if (opts.ids && opts.ids.length > 0) {
-    params.set("ids", opts.ids.join(","));
-  }
-  appendRedactionParams(params, opts);
-
-  const res = await fetch(`/api/compare?${params.toString()}`, {
-    signal: opts.signal,
-  });
-  if (!res.ok) {
-    throw new Error(`Compare request failed (${res.status})`);
-  }
-  const data = (await res.json()) as { sessions?: SessionDetail[] };
-  return Array.isArray(data.sessions) ? data.sessions : [];
-}
-
 export async function fetchTimeline(opts: {
   ids?: string[];
   expandSwarm?: boolean;
