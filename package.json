@@ -23,7 +23,7 @@
   },
   "type": "module",
   "scripts": {
-    "build:ui": "bun build src/ui/main.tsx --outdir=dist --target=browser --sourcemap=linked && cp src/ui/styles.css dist/styles.css && cp public/index.html dist/index.html",
+    "build:ui": "bun build src/ui/main.tsx --outdir=dist --target=browser --production --sourcemap=linked && cp src/ui/styles.css dist/styles.css && cp public/index.html dist/index.html",
     "build:app": "bash macos/buildApp.sh",
     "build": "bun run build:ui && bun run build:app",
     "start": "bun run src/server/index.ts",
