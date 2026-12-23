@@ -386,3 +386,29 @@ describe("Reading a file that grows", () => {
     expect(third.items.map((i) => i.text)).toEqual(["Again"]);
   });
 });
+
+describe("Finding session files", () => {
+  test("a new or deleted file in an old directory shows on the next refresh", async () => {
+    const dir = path.join(roots.claudeDir, "-home-alice-projects-old");
+    const file = (name: string) => path.join(dir, `${name}.jsonl`);
+    const record = { type: "user", message: { role: "user", content: "Constructed" } };
+    writeJsonl(file("one"), [record]);
+    const lastWeek = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(dir, lastWeek, lastWeek);
+    const names = async () =>
+      (await listSessions({ roots, provider: "claude" }))
+        .filter((s) => path.dirname(s.filePath) === dir)
+        .map((s) => path.basename(s.filePath, ".jsonl"))
+        .sort();
+    expect(await names()).toEqual(["one"]);
+    expect(await names()).toEqual(["one"]);
+
+    writeJsonl(file("two"), [record]);
+    expect(await names()).toEqual(["one", "two"]);
+    writeJsonl(file("three"), [record]);
+    fs.rmSync(file("one"));
+    expect(await names()).toEqual(["three", "two"]);
+    fs.rmSync(dir, { recursive: true });
+    expect(await names()).toEqual([]);
+  });
+});

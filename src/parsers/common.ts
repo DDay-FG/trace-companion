@@ -1348,10 +1348,33 @@ export function cloneToolEvent(tool: ToolEvent): ToolEvent {
   return { ...tool };
 }
 
-export function safeReaddir(dir: string): fs.Dirent[] {
+const DIR_CACHE = new Map<string, { mtimeMs: number; entries: readonly fs.Dirent[] }>();
+const DIR_SETTLED_MS = 2000;
+
+/**
+ * Lists a directory. The list views look at more than a thousand directories on each
+ * refresh, and the modification time of a directory changes when an entry comes or goes,
+ * so an unchanged directory needs only a stat. A directory that changed in the last two
+ * seconds is not cached, because some file systems store times with a low resolution.
+ */
+export function safeReaddir(dir: string): readonly fs.Dirent[] {
+  const st = safeStat(dir);
+  if (!st) {
+    DIR_CACHE.delete(dir);
+    return [];
+  }
+  const cached = DIR_CACHE.get(dir);
+  if (cached && cached.mtimeMs === st.mtimeMs) return cached.entries;
   try {
-    return fs.readdirSync(dir, { withFileTypes: true });
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    if (Date.now() - st.mtimeMs > DIR_SETTLED_MS) {
+      DIR_CACHE.set(dir, { mtimeMs: st.mtimeMs, entries });
+    } else {
+      DIR_CACHE.delete(dir);
+    }
+    return entries;
   } catch {
+    DIR_CACHE.delete(dir);
     return [];
   }
 }

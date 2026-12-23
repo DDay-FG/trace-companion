@@ -70,7 +70,7 @@ type AgySwarmCoordinatorMeta = {
   workers: AgySwarmWorkerMeta[];
 };
 
-type AgySwarmIndex = {
+export type AgySwarmIndex = {
   coordinators: Map<string, AgySwarmCoordinatorMeta>;
   workerByBrainId: Map<string, AgySwarmWorkerMeta>;
 };

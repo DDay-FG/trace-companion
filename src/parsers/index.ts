@@ -12,9 +12,11 @@ import type {
 } from "../shared/types.ts";
 import {
   discoverAgyFiles,
+  loadAgySwarmIndex,
   parseAgyFile,
   readAgyIncremental,
   summarizeAgyFile,
+  type AgySwarmIndex,
 } from "./agy.ts";
 import {
   discoverClaudeFiles,
@@ -155,7 +157,10 @@ function collectCandidates(
   return candidates;
 }
 
-function summarizeCandidate(c: Candidate): SessionSummary | null {
+function summarizeCandidate(
+  c: Candidate,
+  agySwarmIndex?: AgySwarmIndex,
+): SessionSummary | null {
   switch (c.provider) {
     case "claude": {
       const parentId = c.parentFilePath
@@ -170,7 +175,7 @@ function summarizeCandidate(c: Candidate): SessionSummary | null {
       return summarizeCodexFile(c.filePath, c.rootDir, parentId);
     }
     case "agy":
-      return summarizeAgyFile(c.filePath, c.rootDir);
+      return summarizeAgyFile(c.filePath, c.rootDir, agySwarmIndex);
     case "grok":
       return summarizeGrokFile(c.filePath, c.rootDir);
     case "teamup":
@@ -251,9 +256,14 @@ export async function listSessions(
   const toScan = selectCandidatesForScan(candidates, opts);
   const query = opts?.q?.trim().toLowerCase() ?? "";
 
+  // Read the swarm files once for the whole list, not again for each session.
+  const agySwarmIndex = toScan.some((c) => c.provider === "agy")
+    ? loadAgySwarmIndex(roots.agyDir)
+    : undefined;
+
   const summaries: SessionSummary[] = [];
   for (const c of toScan) {
-    const raw = summarizeCandidate(c);
+    const raw = summarizeCandidate(c, agySwarmIndex);
     if (!raw) continue;
     const finalSummary = opts?.redact?.enabled
       ? redactSessionSummary(raw, opts.redact)
