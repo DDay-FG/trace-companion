@@ -210,6 +210,34 @@ describe("Codex rollouts", () => {
     payload: { id, timestamp: at(0), cwd: "/home/alice/projects/demo", ...extra },
   });
 
+  test("shows prompts from another thread, which have no call id", async () => {
+    const file = codexFile("00000000-0000-4000-8000-000000000002");
+    const fromThread = (input: string) =>
+      `<codex_delegation><source_thread_id>0a1b2c3d-0000-4000-8000-00000000000a</source_thread_id><input>${input}</input></codex_delegation>`;
+    const inserted = (second: number, name: string, output: string) =>
+      item(second, {
+        type: "function_call_output",
+        name,
+        output,
+        internal_chat_message_metadata_passthrough: { turn_id: "turn-1" },
+      });
+    writeJsonl(file, [
+      meta("00000000-0000-4000-8000-000000000002"),
+      inserted(1, "create_thread", fromThread("Check the constructed parser.")),
+      inserted(2, "send_message_to_thread", fromThread("Now check the tests.")),
+      inserted(3, "goal_objective", "Finish the constructed work."),
+      item(4, { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] }),
+    ]);
+    const { items, summary } = await openSession(file, "codex");
+    expect(items.map((i) => [i.kind, i.origin, i.interAgent?.fromAgent, i.text])).toEqual([
+      ["user", "subagent", "thread:0a1b2c3d", fromThread("Check the constructed parser.")],
+      ["user", "subagent", "thread:0a1b2c3d", fromThread("Now check the tests.")],
+      ["system", "system", undefined, "Finish the constructed work."],
+      ["assistant", undefined, undefined, "Done."],
+    ]);
+    expect(summary.title).toBe("Check the constructed parser.");
+  });
+
   test("marks a failed script as an error", async () => {
     const file = codexFile("00000000-0000-4000-8000-000000000001");
     const call = (second: number, id: string, output: string) => [

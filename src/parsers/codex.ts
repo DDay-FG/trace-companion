@@ -421,6 +421,8 @@ function hasEncryptedContentBlock(content: unknown): boolean {
   return false;
 }
 
+const SOURCE_THREAD_RE = /<source_thread_id>\s*([^<\s]+)\s*<\/source_thread_id>/;
+
 function detectToolOutputError(outputText: string, payload: Record<string, unknown>): boolean {
   if (payload.is_error === true || payload.status === "failed" || payload.status === "error") {
     return true;
@@ -554,8 +556,10 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
     ordinal?: number;
     timestamp?: string;
     timestampMs?: number;
+    fromThread?: string;
   }) => {
-    const { lineIdx, text, turnId, ordinal, timestamp, timestampMs } = params;
+    const { lineIdx, text, turnId, ordinal, timestamp, timestampMs, fromThread } =
+      params;
     if (!text) return;
     if (
       text.startsWith("# AGENTS.md") ||
@@ -564,15 +568,18 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
       return;
     }
 
-    const head = text.slice(0, 120);
-    const keyed = `${turnId}:${head}`;
-    const loose = `:${head}`;
-    if (state.seenUserTexts.has(keyed) || (turnId && state.seenUserTexts.has(loose))) {
-      return;
-    }
-    state.seenUserTexts.add(keyed);
-    if (!turnId) {
-      state.seenUserTexts.add(loose);
+    // Prompts from another thread start with the same envelope and are stored only once.
+    if (!fromThread) {
+      const head = text.slice(0, 120);
+      const keyed = `${turnId}:${head}`;
+      const loose = `:${head}`;
+      if (state.seenUserTexts.has(keyed) || (turnId && state.seenUserTexts.has(loose))) {
+        return;
+      }
+      state.seenUserTexts.add(keyed);
+      if (!turnId) {
+        state.seenUserTexts.add(loose);
+      }
     }
 
     const isInheritedForkHistory = Boolean(
@@ -601,7 +608,11 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
         : undefined,
       isFirstUserPrompt: isFirst,
       isHeadlessExec: state.isHeadlessExec && !isInheritedForkHistory,
-      fromAgentHint: treatAsSubagentPrompt ? "codex" : undefined,
+      fromAgentHint: fromThread
+        ? `thread:${fromThread.slice(0, 8)}`
+        : treatAsSubagentPrompt
+          ? "codex"
+          : undefined,
       toAgentHint: state.agentName || state.agentPath || "codex",
     });
 
@@ -900,7 +911,36 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
     if (pType === "function_call_output" || pType === "custom_tool_call_output") {
       const callId =
         typeof payload.call_id === "string" ? payload.call_id : "";
-      const idx = callId ? state.toolIndexByCallId.get(callId) : undefined;
+      if (!callId) {
+        // No tool call made this record. The Codex app put the text into the thread:
+        // a prompt from another thread, or context such as the current goal.
+        const text = extractTextContent(payload.output).trim();
+        const fromThread = SOURCE_THREAD_RE.exec(text)?.[1];
+        if (fromThread) {
+          emitUserPrompt({
+            lineIdx,
+            text,
+            turnId: "",
+            ordinal,
+            timestamp,
+            timestampMs,
+            fromThread,
+          });
+        } else if (text) {
+          const item: TraceItem = {
+            id: `cx-${lineIdx}-context`,
+            kind: "system",
+            text,
+            charCount: text.length,
+            origin: "system",
+          };
+          if (timestamp) item.timestamp = timestamp;
+          if (timestampMs !== undefined) item.timestampMs = timestampMs;
+          pushNew(item);
+        }
+        continue;
+      }
+      const idx = state.toolIndexByCallId.get(callId);
       if (idx !== undefined) {
         const targetItem = state.items[idx];
         if (targetItem?.tool) {
@@ -1008,6 +1048,7 @@ function buildCodexSummary(
           /^[\s\S]*?^##\s*My request(?: for Codex)?:\s*\n?/im,
           "",
         )
+        .replace(SOURCE_THREAD_RE, "")
         .trim() || state.firstUserPrompt
     : undefined;
   const rawTitle =
