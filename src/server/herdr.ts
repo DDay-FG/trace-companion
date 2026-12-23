@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { redactText } from "../shared/redact.ts";
+import { redactHerdrSnapshot } from "../shared/redact.ts";
 import type {
   HerdrAgentStatus,
   HerdrPaneSummary,
@@ -580,61 +580,6 @@ export function matchHerdrPanesToSessions(
     }
     return out;
   });
-}
-
-export function redactHerdrSnapshot(
-  snapshot: HerdrSnapshotResponse,
-  redaction?: RedactionOptions,
-): HerdrSnapshotResponse {
-  if (!redaction?.enabled) return snapshot;
-  return {
-    available: snapshot.available,
-    ...(snapshot.focusedPaneId !== undefined
-      ? { focusedPaneId: redactText(snapshot.focusedPaneId, redaction) }
-      : {}),
-    updatedAt: snapshot.updatedAt,
-    panes: snapshot.panes.map((pane) => ({
-      paneId: redactText(pane.paneId, redaction),
-      ...(pane.workspaceId !== undefined
-        ? { workspaceId: redactText(pane.workspaceId, redaction) }
-        : {}),
-      ...(pane.tabId !== undefined
-        ? { tabId: redactText(pane.tabId, redaction) }
-        : {}),
-      provider: pane.provider,
-      status: pane.status,
-      focused: pane.focused,
-      cwd: redactText(pane.cwd, redaction),
-      title: redactText(pane.title, redaction),
-      ...(pane.matchedSessionId !== undefined
-        ? { matchedSessionId: pane.matchedSessionId }
-        : {}),
-      ...(pane.matchedSessionTitle !== undefined
-        ? {
-            matchedSessionTitle: redactText(
-              pane.matchedSessionTitle,
-              redaction,
-            ),
-          }
-        : {}),
-      ...(pane.matchConfidence !== undefined
-        ? { matchConfidence: pane.matchConfidence }
-        : {}),
-      ...(pane.activeSubagentCount !== undefined
-        ? { activeSubagentCount: pane.activeSubagentCount }
-        : {}),
-      ...(pane.activeSubagentNames !== undefined
-        ? {
-            activeSubagentNames: pane.activeSubagentNames.map((name) =>
-              redactText(name, redaction),
-            ),
-          }
-        : {}),
-      ...(pane.swarmTitle !== undefined
-        ? { swarmTitle: redactText(pane.swarmTitle, redaction) }
-        : {}),
-    })),
-  };
 }
 
 function snapshotSignature(snapshot: HerdrSnapshotResponse): string {

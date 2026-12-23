@@ -248,11 +248,27 @@ export function redactHerdrSnapshot(
   if (!options?.enabled) return snapshot;
   const customRe = compileCustomTerms(options.customTerms);
   return {
-    ...snapshot,
+    available: snapshot.available,
+    ...(snapshot.focusedPaneId !== undefined
+      ? { focusedPaneId: redactTextWithCompiled(snapshot.focusedPaneId, customRe) }
+      : {}),
+    updatedAt: snapshot.updatedAt,
     panes: snapshot.panes.map((pane) => ({
-      ...pane,
+      paneId: redactTextWithCompiled(pane.paneId, customRe),
+      ...(pane.workspaceId !== undefined
+        ? { workspaceId: redactTextWithCompiled(pane.workspaceId, customRe) }
+        : {}),
+      ...(pane.tabId !== undefined
+        ? { tabId: redactTextWithCompiled(pane.tabId, customRe) }
+        : {}),
+      provider: pane.provider,
+      status: pane.status,
+      focused: pane.focused,
       cwd: redactTextWithCompiled(pane.cwd, customRe),
       title: redactTextWithCompiled(pane.title, customRe),
+      ...(pane.matchedSessionId !== undefined
+        ? { matchedSessionId: pane.matchedSessionId }
+        : {}),
       ...(pane.matchedSessionTitle !== undefined
         ? {
             matchedSessionTitle: redactTextWithCompiled(
@@ -261,17 +277,21 @@ export function redactHerdrSnapshot(
             ),
           }
         : {}),
+      ...(pane.matchConfidence !== undefined
+        ? { matchConfidence: pane.matchConfidence }
+        : {}),
+      ...(pane.activeSubagentCount !== undefined
+        ? { activeSubagentCount: pane.activeSubagentCount }
+        : {}),
       ...(pane.activeSubagentNames !== undefined
         ? {
-            activeSubagentNames: pane.activeSubagentNames.map((n) =>
-              redactTextWithCompiled(n, customRe),
+            activeSubagentNames: pane.activeSubagentNames.map((name) =>
+              redactTextWithCompiled(name, customRe),
             ),
           }
         : {}),
       ...(pane.swarmTitle !== undefined
-        ? {
-            swarmTitle: redactTextWithCompiled(pane.swarmTitle, customRe),
-          }
+        ? { swarmTitle: redactTextWithCompiled(pane.swarmTitle, customRe) }
         : {}),
     })),
   };

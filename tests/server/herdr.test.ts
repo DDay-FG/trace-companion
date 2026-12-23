@@ -8,8 +8,8 @@ import {
   HerdrService,
   matchHerdrPanesToSessions,
   parseHerdrRawSnapshot,
-  redactHerdrSnapshot,
 } from "../../src/server/herdr.ts";
+import { redactHerdrSnapshot } from "../../src/shared/redact.ts";
 import {
   createServer,
   type ServerDataSource,

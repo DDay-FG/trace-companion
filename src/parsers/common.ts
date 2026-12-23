@@ -6,7 +6,6 @@ import type {
   PromptOrigin,
   Provider,
   SessionSummary,
-  ToolEvent,
   TraceItem,
 } from "../shared/types.ts";
 
@@ -1342,10 +1341,6 @@ export function classifyToolInterAgent(
   }
 
   return undefined;
-}
-
-export function cloneToolEvent(tool: ToolEvent): ToolEvent {
-  return { ...tool };
 }
 
 const DIR_CACHE = new Map<string, { mtimeMs: number; entries: readonly fs.Dirent[] }>();
