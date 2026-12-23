@@ -562,10 +562,6 @@ export class ParseStateCache<S extends ParseState> {
     private readonly canSkip?: (head: string) => boolean,
   ) {}
 
-  get(filePath: string, rootDir: string): S | undefined {
-    return this.entries.get(`${rootDir}::${filePath}`)?.state;
-  }
-
   /**
    * Reads the file up to the size in `st` and gives the new lines to `apply`. A session
    * that a person opened counts as used now, and a session that only the list needs counts
