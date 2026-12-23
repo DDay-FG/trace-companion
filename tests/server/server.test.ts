@@ -322,7 +322,12 @@ describe("traceCompanion server", () => {
   });
 
   test("serves allowlisted Söhne fonts and blocks arbitrary font paths", async () => {
-    const server = trackServer(createServer({ port: 0 }));
+    // Constructed files: the licensed fonts are not in this repository.
+    const fontsDir = createTempDir();
+    for (const fileName of Object.values(FONT_ALLOWLIST)) {
+      writeFileSync(join(fontsDir, fileName), "OTTO".padEnd(10_001, "\0"));
+    }
+    const server = trackServer(createServer({ port: 0, fontsDir }));
 
     for (const fontRoute of Object.keys(FONT_ALLOWLIST)) {
       const res = await fetch(`${server.url}${fontRoute}`);

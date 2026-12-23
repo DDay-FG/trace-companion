@@ -28,11 +28,11 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Run tests
-        run: bun test
-
       - name: Build UI bundle
         run: bun run build:ui
+
+      - name: Run tests
+        run: bun test
 
       - name: Build macOS app (macOS 26+ SDK)
         if: runner.os == 'macOS'
