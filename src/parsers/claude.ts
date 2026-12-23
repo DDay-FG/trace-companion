@@ -15,14 +15,18 @@ import {
   extractTextContent,
   formatInputPreview,
   isActiveFromMtime,
+  itemsChangedSince,
   normalizeItemTimestamps,
+  ParseStateCache,
   parseTimestampMs,
-  readCompleteLinesFromOffset,
+  pushItem,
+  replaceItem,
   safeReaddir,
   safeStat,
   SUBAGENT_WORKING_WINDOW_MS,
   summarizeToolCall,
   truncatePreview,
+  type ParseState,
 } from "./common.ts";
 
 export type ClaudeDiscoveredFile = {
@@ -34,13 +38,7 @@ export type ClaudeDiscoveredFile = {
   parentFilePath?: string;
 };
 
-type ClaudeParseState = {
-  filePath: string;
-  rootDir: string;
-  byteOffset: number;
-  mtimeMs: number;
-  lineIndex: number;
-  items: TraceItem[];
+type ClaudeParseState = ParseState & {
   toolIndexByUseId: Map<string, number>;
   model?: string;
   cwd?: string;
@@ -57,17 +55,22 @@ const SUMMARY_CACHE = new Map<
   { mtimeMs: number; size: number; subagentCount: number; summary: SessionSummary }
 >();
 
-const STATE_CACHE = new Map<string, ClaudeParseState>();
-const MAX_STATE_CACHE = 24;
-
-function putStateCache(key: string, state: ClaudeParseState): void {
-  if (STATE_CACHE.has(key)) STATE_CACHE.delete(key);
-  STATE_CACHE.set(key, state);
-  if (STATE_CACHE.size > MAX_STATE_CACHE) {
-    const oldest = STATE_CACHE.keys().next().value;
-    if (oldest !== undefined) STATE_CACHE.delete(oldest);
-  }
+function isIgnoredClaudeLine(line: string): boolean {
+  const head = line.slice(0, 180);
+  return (
+    head.includes('"api-request-shape"') ||
+    head.includes('"api-request-blob"') ||
+    head.includes('"data-flow-records"') ||
+    head.includes('"file-history-snapshot"') ||
+    head.includes('"api-request"') ||
+    head.includes('"queue-operation"')
+  );
 }
+
+const STATES = new ParseStateCache<ClaudeParseState>(
+  (base) => ({ ...base, toolIndexByUseId: new Map() }),
+  isIgnoredClaudeLine,
+);
 
 export function discoverClaudeFiles(
   claudeDir: string,
@@ -258,16 +261,6 @@ function inferCwdFromClaudeSlug(slug: string): string | undefined {
 
 function isRelevantClaudeLine(line: string, needCwd: boolean): boolean {
   const head = line.slice(0, 180);
-  if (
-    head.includes('"api-request-shape"') ||
-    head.includes('"api-request-blob"') ||
-    head.includes('"data-flow-records"') ||
-    head.includes('"file-history-snapshot"') ||
-    head.includes('"api-request"') ||
-    head.includes('"queue-operation"')
-  ) {
-    return false;
-  }
   if (head.includes('"attachment"')) {
     return (
       line.slice(0, 400).includes('"queued_command"') ||
@@ -289,21 +282,8 @@ function isRelevantClaudeLine(line: string, needCwd: boolean): boolean {
   );
 }
 
-function applyClaudeLines(
-  state: ClaudeParseState,
-  lines: string[],
-): TraceItem[] {
-  const touched: TraceItem[] = [];
-  const touchedSet = new Set<number>();
+function applyClaudeLines(state: ClaudeParseState, lines: Iterable<string>): void {
   const subagentId = extractSubagentLabel(state.filePath);
-
-  const pushNew = (item: TraceItem): number => {
-    const idx = state.items.length;
-    state.items.push(item);
-    touched.push(item);
-    touchedSet.add(idx);
-    return idx;
-  };
 
   for (const line of lines) {
     const lineIdx = state.lineIndex++;
@@ -399,7 +379,7 @@ function applyClaudeLines(
           if (model) item.model = model;
           if (subagentId) item.subagentId = subagentId;
           if (signals.length > 0) item.signals = signals;
-          pushNew(item);
+          pushItem(state, item);
         } else if (bType === "text") {
           const text = typeof block.text === "string" ? block.text : "";
           if (!text.trim()) continue;
@@ -413,7 +393,7 @@ function applyClaudeLines(
           if (timestampMs !== undefined) item.timestampMs = timestampMs;
           if (model) item.model = model;
           if (subagentId) item.subagentId = subagentId;
-          pushNew(item);
+          pushItem(state, item);
         } else if (bType === "tool_use") {
           const useId =
             typeof block.id === "string" && block.id
@@ -449,13 +429,9 @@ function applyClaudeLines(
 
           const existingIdx = state.toolIndexByUseId.get(useId);
           if (existingIdx !== undefined) {
-            state.items[existingIdx] = item;
-            if (!touchedSet.has(existingIdx)) {
-              touched.push(item);
-              touchedSet.add(existingIdx);
-            }
+            replaceItem(state, existingIdx, item);
           } else {
-            const idx = pushNew(item);
+            const idx = pushItem(state, item);
             state.toolIndexByUseId.set(useId, idx);
           }
         }
@@ -523,7 +499,7 @@ function applyClaudeLines(
           if (effectiveSubagentId) remItem.subagentId = effectiveSubagentId;
           if (classifiedRem.subagentLabel) remItem.subagentLabel = classifiedRem.subagentLabel;
           if (classifiedRem.interAgent) remItem.interAgent = classifiedRem.interAgent;
-          pushNew(remItem);
+          pushItem(state, remItem);
         }
 
         const stripped = stripSystemReminders(rawPiece);
@@ -574,7 +550,7 @@ function applyClaudeLines(
         if (effectiveSubagentId) item.subagentId = effectiveSubagentId;
         if (classified.subagentLabel) item.subagentLabel = classified.subagentLabel;
         if (classified.interAgent) item.interAgent = classified.interAgent;
-        pushNew(item);
+        pushItem(state, item);
       };
 
       if (Array.isArray(content)) {
@@ -612,14 +588,7 @@ function applyClaudeLines(
                   ...targetItem,
                   tool: updatedTool,
                 };
-                state.items[idx] = updatedItem;
-                if (!touchedSet.has(idx)) {
-                  touched.push(updatedItem);
-                  touchedSet.add(idx);
-                } else {
-                  const ti = touched.findIndex((t) => t.id === updatedItem.id);
-                  if (ti >= 0) touched[ti] = updatedItem;
-                }
+                replaceItem(state, idx, updatedItem);
               }
             }
           } else if (block.type === "text" && typeof block.text === "string") {
@@ -638,8 +607,6 @@ function applyClaudeLines(
       }
     }
   }
-
-  return touched;
 }
 
 function getClaudeSubagentActivity(subagentPaths: string[]): {
@@ -728,43 +695,6 @@ function buildClaudeSummary(
   });
 }
 
-function ensureClaudeState(
-  filePath: string,
-  claudeDir: string,
-  st: fs.Stats,
-): ClaudeParseState {
-  const cacheKey = `${claudeDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  if (!state || state.byteOffset > st.size) {
-    state = {
-      filePath,
-      rootDir: claudeDir,
-      byteOffset: 0,
-      mtimeMs: st.mtimeMs,
-      lineIndex: 0,
-      items: [],
-      toolIndexByUseId: new Map(),
-    };
-  }
-
-  if (state.byteOffset < st.size) {
-    const chunk = readCompleteLinesFromOffset(filePath, state.byteOffset);
-    if (chunk.reset) {
-      state.items = [];
-      state.toolIndexByUseId.clear();
-      state.lineIndex = 0;
-    }
-    applyClaudeLines(state, chunk.lines);
-    state.byteOffset = chunk.nextByteOffset;
-    state.mtimeMs = chunk.mtimeMs;
-  } else {
-    state.mtimeMs = st.mtimeMs;
-  }
-
-  putStateCache(cacheKey, state);
-  return state;
-}
-
 export function summarizeClaudeFile(
   filePath: string,
   claudeDir: string,
@@ -820,7 +750,7 @@ export function summarizeClaudeFile(
       ? encodeSessionId("claude", resolvedParentPath, claudeDir)
       : undefined);
 
-  const state = ensureClaudeState(filePath, claudeDir, st);
+  const state = STATES.update(filePath, claudeDir, st, applyClaudeLines, false);
   const summary = buildClaudeSummary(state, subagentPaths, effectiveParentId);
   SUMMARY_CACHE.set(filePath, {
     mtimeMs: st.mtimeMs,
@@ -831,64 +761,12 @@ export function summarizeClaudeFile(
   return summary;
 }
 
-export function parseClaudeFile(
+function openClaudeSession(
   filePath: string,
   claudeDir: string,
-  parentSessionId?: string,
 ): {
+  state: ClaudeParseState;
   summary: SessionSummary;
-  items: TraceItem[];
-  byteOffset: number;
-  subagents: SessionSummary[];
-} | null {
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) return null;
-
-  const resolvedParentPath =
-    parentSessionId === undefined
-      ? getClaudeParentPath(filePath, claudeDir)
-      : undefined;
-  const effectiveParentId =
-    parentSessionId ??
-    (resolvedParentPath
-      ? encodeSessionId("claude", resolvedParentPath, claudeDir)
-      : undefined);
-
-  const state = ensureClaudeState(filePath, claudeDir, st);
-
-  const selfId = encodeSessionId("claude", filePath, claudeDir);
-  const subagentPaths = getClaudeSubagentPaths(filePath);
-  const subagents: SessionSummary[] = [];
-  for (const subPath of subagentPaths) {
-    const subSummary = summarizeClaudeFile(subPath, claudeDir, selfId);
-    if (subSummary) subagents.push(subSummary);
-  }
-
-  const summary = buildClaudeSummary(state, subagentPaths, effectiveParentId);
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-  SUMMARY_CACHE.set(filePath, {
-    mtimeMs: st.mtimeMs,
-    size: st.size,
-    subagentCount: subagents.length,
-    summary,
-  });
-
-  return {
-    summary,
-    items: state.items.map(cloneTraceItem),
-    byteOffset: state.byteOffset,
-    subagents,
-  };
-}
-
-export function readClaudeIncremental(
-  filePath: string,
-  claudeDir: string,
-  fromByteOffset: number,
-): {
-  items: TraceItem[];
-  summary: SessionSummary;
-  byteOffset: number;
   subagents: SessionSummary[];
 } | null {
   const st = safeStat(filePath);
@@ -899,61 +777,7 @@ export function readClaudeIncremental(
     ? encodeSessionId("claude", parentPath, claudeDir)
     : undefined;
 
-  const cacheKey = `${claudeDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  let deltaItems: TraceItem[] = [];
-
-  if (state && state.byteOffset === fromByteOffset && st.size >= fromByteOffset) {
-    if (st.size > fromByteOffset) {
-      const chunk = readCompleteLinesFromOffset(filePath, fromByteOffset);
-      deltaItems = applyClaudeLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      state.mtimeMs = st.mtimeMs;
-    }
-  } else {
-    state = {
-      filePath,
-      rootDir: claudeDir,
-      byteOffset: 0,
-      mtimeMs: st.mtimeMs,
-      lineIndex: 0,
-      items: [],
-      toolIndexByUseId: new Map(),
-    };
-    if (fromByteOffset > 0 && fromByteOffset <= st.size) {
-      // Seed state up to fromByteOffset, then apply remaining as delta
-      const prefixBuf = Buffer.allocUnsafe(fromByteOffset);
-      const fd = fs.openSync(filePath, "r");
-      let read = 0;
-      try {
-        while (read < fromByteOffset) {
-          const n = fs.readSync(fd, prefixBuf, read, fromByteOffset - read, read);
-          if (n <= 0) break;
-          read += n;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-      const prefixText = prefixBuf.subarray(0, read).toString("utf8");
-      const prefixLines = prefixText.split(/\r?\n/).filter(Boolean);
-      applyClaudeLines(state, prefixLines);
-      state.byteOffset = read;
-
-      const chunk = readCompleteLinesFromOffset(filePath, read);
-      deltaItems = applyClaudeLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      const chunk = readCompleteLinesFromOffset(filePath, 0);
-      deltaItems = applyClaudeLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    }
-  }
-
-  putStateCache(cacheKey, state);
+  const state = STATES.update(filePath, claudeDir, st, applyClaudeLines, true);
 
   const selfId = encodeSessionId("claude", filePath, claudeDir);
   const subagentPaths = getClaudeSubagentPaths(filePath);
@@ -972,8 +796,44 @@ export function readClaudeIncremental(
     summary,
   });
 
+  return { state, summary, subagents };
+}
+
+export function parseClaudeFile(
+  filePath: string,
+  claudeDir: string,
+): {
+  summary: SessionSummary;
+  items: TraceItem[];
+  byteOffset: number;
+  subagents: SessionSummary[];
+} | null {
+  const session = openClaudeSession(filePath, claudeDir);
+  if (!session) return null;
+  const { state, summary, subagents } = session;
   return {
-    items: deltaItems.map(cloneTraceItem),
+    summary,
+    items: state.items.map(cloneTraceItem),
+    byteOffset: state.byteOffset,
+    subagents,
+  };
+}
+
+export function readClaudeIncremental(
+  filePath: string,
+  claudeDir: string,
+  fromByteOffset: number,
+): {
+  items: TraceItem[];
+  summary: SessionSummary;
+  byteOffset: number;
+  subagents: SessionSummary[];
+} | null {
+  const session = openClaudeSession(filePath, claudeDir);
+  if (!session) return null;
+  const { state, summary, subagents } = session;
+  return {
+    items: itemsChangedSince(state, fromByteOffset),
     summary,
     byteOffset: state.byteOffset,
     subagents,

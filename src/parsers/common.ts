@@ -438,95 +438,181 @@ export function computeDurationMs(
   return e - s;
 }
 
-export type ChunkReadResult = {
-  lines: string[];
-  nextByteOffset: number;
-  fileSize: number;
+/** What a JSONL parser keeps for one session file, so that a refresh reads only the new lines. */
+export type ParseState = {
+  filePath: string;
+  rootDir: string;
+  /** Offset after the last line that the parser used. */
+  byteOffset: number;
   mtimeMs: number;
-  reset: boolean;
+  lineIndex: number;
+  items: TraceItem[];
+  /** For each item, the byte offset after the line that last changed it. */
+  changedAt: number[];
 };
 
-export function readCompleteLinesFromOffset(
-  filePath: string,
-  fromByteOffset: number,
-): ChunkReadResult {
-  const st = fs.statSync(filePath);
-  const fileSize = st.size;
-  const mtimeMs = st.mtimeMs;
-  let offset = Math.max(0, fromByteOffset);
-  let reset = false;
+export function pushItem(state: ParseState, item: TraceItem): number {
+  state.changedAt.push(state.byteOffset);
+  return state.items.push(item) - 1;
+}
 
-  if (offset > fileSize) {
-    offset = 0;
-    reset = true;
-  }
+export function replaceItem(state: ParseState, idx: number, item: TraceItem): void {
+  state.items[idx] = item;
+  state.changedAt[idx] = state.byteOffset;
+}
 
-  if (offset === fileSize) {
-    return { lines: [], nextByteOffset: offset, fileSize, mtimeMs, reset };
-  }
+/** Copies of the items that changed after a byte offset. A smaller file means a new file. */
+export function itemsChangedSince(state: ParseState, byteOffset: number): TraceItem[] {
+  const all = byteOffset > state.byteOffset;
+  return state.items
+    .filter((_, idx) => all || state.changedAt[idx]! > byteOffset)
+    .map(cloneTraceItem);
+}
 
-  const length = fileSize - offset;
-  const buf = Buffer.allocUnsafe(length);
-  const fd = fs.openSync(filePath, "r");
-  let bytesRead = 0;
+const READ_CHUNK_BYTES = 4 * 1024 * 1024;
+const LINE_HEAD_BYTES = 260;
+
+/**
+ * Yields the complete lines after `state.byteOffset`, and moves the offset and the line
+ * index with each one. A last line without a newline counts only when it is valid JSON,
+ * because a live session can be in the middle of a write.
+ *
+ * `canSkip` gets the first 260 bytes of a line. A line that it skips is never decoded.
+ */
+function* readNewLines(
+  state: ParseState,
+  fileSize: number,
+  canSkip?: (head: string) => boolean,
+): Generator<string> {
+  const fd = fs.openSync(state.filePath, "r");
   try {
-    while (bytesRead < length) {
-      const n = fs.readSync(fd, buf, bytesRead, length - bytesRead, offset + bytesRead);
+    let buf = Buffer.allocUnsafe(
+      Math.min(READ_CHUNK_BYTES, fileSize - state.byteOffset),
+    );
+    let filled = 0;
+    let readAt = state.byteOffset;
+    while (true) {
+      const n = fs.readSync(
+        fd,
+        buf,
+        filled,
+        Math.min(buf.length - filled, fileSize - readAt),
+        readAt,
+      );
       if (n <= 0) break;
-      bytesRead += n;
+      const data = buf.subarray(0, filled + n);
+      let lineStart = 0;
+      let newline = data.indexOf(0x0a, filled);
+      while (newline >= 0) {
+        const lineEnd =
+          newline > lineStart && data[newline - 1] === 0x0d ? newline - 1 : newline;
+        state.byteOffset += newline + 1 - lineStart;
+        if (lineEnd > lineStart) {
+          const headEnd = Math.min(lineEnd, lineStart + LINE_HEAD_BYTES);
+          if (canSkip?.(data.toString("latin1", lineStart, headEnd))) {
+            state.lineIndex += 1;
+          } else {
+            yield data.toString("utf8", lineStart, lineEnd);
+          }
+        }
+        lineStart = newline + 1;
+        newline = data.indexOf(0x0a, lineStart);
+      }
+      readAt += n;
+      filled = data.length - lineStart;
+      if (lineStart > 0) {
+        buf.copyWithin(0, lineStart, data.length);
+      } else if (filled === buf.length && readAt < fileSize) {
+        const larger = Buffer.allocUnsafe(
+          Math.min(buf.length * 2, filled + fileSize - readAt),
+        );
+        buf.copy(larger, 0, 0, filled);
+        buf = larger;
+      }
+    }
+
+    if (filled > 0) {
+      const tail = buf.toString("utf8", 0, filled).trim();
+      if (tail) {
+        try {
+          JSON.parse(tail);
+        } catch {
+          return;
+        }
+      }
+      state.byteOffset += filled;
+      if (canSkip?.(tail.slice(0, LINE_HEAD_BYTES))) {
+        state.lineIndex += 1;
+      } else if (tail) {
+        yield tail;
+      }
     }
   } finally {
     fs.closeSync(fd);
   }
+}
 
-  const slice = bytesRead < length ? buf.subarray(0, bytesRead) : buf;
-  const lastNewline = slice.lastIndexOf(0x0a);
+const MAX_CACHED_STATES = 24;
 
-  let consumedBytes = 0;
-  let textToSplit = "";
+/** The parse states of the sessions of one provider that were used most recently. */
+export class ParseStateCache<S extends ParseState> {
+  private readonly entries = new Map<string, { state: S; usedAtMs: number }>();
 
-  if (lastNewline >= 0) {
-    consumedBytes = lastNewline + 1;
-    textToSplit = slice.subarray(0, consumedBytes).toString("utf8");
+  constructor(
+    private readonly create: (base: ParseState) => S,
+    private readonly canSkip?: (head: string) => boolean,
+  ) {}
+
+  get(filePath: string, rootDir: string): S | undefined {
+    return this.entries.get(`${rootDir}::${filePath}`)?.state;
   }
 
-  const trailing = slice.subarray(consumedBytes);
-  const lines: string[] = [];
-
-  if (textToSplit.length > 0) {
-    let start = 0;
-    while (start < textToSplit.length) {
-      let nl = textToSplit.indexOf("\n", start);
-      if (nl === -1) nl = textToSplit.length;
-      let line = textToSplit.slice(start, nl);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      if (line.length > 0) lines.push(line);
-      start = nl + 1;
+  /**
+   * Reads the file up to the size in `st` and gives the new lines to `apply`. A session
+   * that a person opened counts as used now, and a session that only the list needs counts
+   * as used when its file last changed. The list can then never push out an open session.
+   */
+  update(
+    filePath: string,
+    rootDir: string,
+    st: fs.Stats,
+    apply: (state: S, lines: Iterable<string>) => void,
+    isOpen: boolean,
+  ): S {
+    const key = `${rootDir}::${filePath}`;
+    const entry = this.entries.get(key);
+    let state = entry?.state;
+    if (!state || state.byteOffset > st.size) {
+      state = this.create({
+        filePath,
+        rootDir,
+        byteOffset: 0,
+        mtimeMs: st.mtimeMs,
+        lineIndex: 0,
+        items: [],
+        changedAt: [],
+      });
     }
-  }
+    if (state.byteOffset < st.size) {
+      apply(state, readNewLines(state, st.size, this.canSkip));
+    }
+    state.mtimeMs = st.mtimeMs;
 
-  if (trailing.length > 0) {
-    const tailStr = trailing.toString("utf8").trim();
-    if (tailStr.length > 0) {
-      try {
-        JSON.parse(tailStr);
-        lines.push(tailStr);
-        consumedBytes = slice.length;
-      } catch {
-        // Partial JSON line being written; keep byteOffset at last complete newline
+    const usedAtMs = Math.max(entry?.usedAtMs ?? 0, isOpen ? Date.now() : st.mtimeMs);
+    this.entries.set(key, { state, usedAtMs });
+    if (this.entries.size > MAX_CACHED_STATES) {
+      let oldestKey = key;
+      let oldestMs = Infinity;
+      for (const [candidate, { usedAtMs: ms }] of this.entries) {
+        if (ms < oldestMs) {
+          oldestKey = candidate;
+          oldestMs = ms;
+        }
       }
-    } else {
-      consumedBytes = slice.length;
+      this.entries.delete(oldestKey);
     }
+    return state;
   }
-
-  return {
-    lines,
-    nextByteOffset: offset + consumedBytes,
-    fileSize,
-    mtimeMs,
-    reset,
-  };
 }
 
 export function buildSummaryFromItems(params: {

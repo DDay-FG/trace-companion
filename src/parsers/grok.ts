@@ -14,13 +14,17 @@ import {
   extractTextContent,
   formatInputPreview,
   isActiveFromMtime,
+  itemsChangedSince,
   normalizeItemTimestamps,
+  ParseStateCache,
   parseTimestampMs,
-  readCompleteLinesFromOffset,
+  pushItem,
+  replaceItem,
   safeReaddir,
   safeStat,
   summarizeToolCall,
   truncatePreview,
+  type ParseState,
 } from "./common.ts";
 
 export type GrokDiscoveredFile = {
@@ -40,13 +44,7 @@ type GrokEventMeta = {
   >;
 };
 
-type GrokParseState = {
-  filePath: string;
-  rootDir: string;
-  byteOffset: number;
-  mtimeMs: number;
-  lineIndex: number;
-  items: TraceItem[];
+type GrokParseState = ParseState & {
   toolIndexByCallId: Map<string, number>;
   model?: string;
   startedAt?: string;
@@ -57,17 +55,10 @@ const SUMMARY_CACHE = new Map<
   string,
   { mtimeMs: number; size: number; summary: SessionSummary }
 >();
-const STATE_CACHE = new Map<string, GrokParseState>();
-const MAX_STATE_CACHE = 24;
-
-function putStateCache(key: string, state: GrokParseState): void {
-  if (STATE_CACHE.has(key)) STATE_CACHE.delete(key);
-  STATE_CACHE.set(key, state);
-  if (STATE_CACHE.size > MAX_STATE_CACHE) {
-    const oldest = STATE_CACHE.keys().next().value;
-    if (oldest !== undefined) STATE_CACHE.delete(oldest);
-  }
-}
+const STATES = new ParseStateCache<GrokParseState>((base) => ({
+  ...base,
+  toolIndexByCallId: new Map(),
+}));
 
 export function discoverGrokFiles(grokDir: string): GrokDiscoveredFile[] {
   const results: GrokDiscoveredFile[] = [];
@@ -185,20 +176,10 @@ function extractGrokReasoning(record: Record<string, unknown>): string {
 
 function applyGrokLines(
   state: GrokParseState,
-  lines: string[],
+  lines: Iterable<string>,
   eventsMeta: GrokEventMeta,
-): TraceItem[] {
-  const touched: TraceItem[] = [];
-  const touchedSet = new Set<number>();
+): void {
   const isEventsOnly = path.basename(state.filePath) === "events.jsonl";
-
-  const pushNew = (item: TraceItem): number => {
-    const idx = state.items.length;
-    state.items.push(item);
-    touched.push(item);
-    touchedSet.add(idx);
-    return idx;
-  };
 
   if (eventsMeta.startedAt && !state.startedAt) {
     state.startedAt = eventsMeta.startedAt;
@@ -267,7 +248,7 @@ function applyGrokLines(
         if (timestamp) item.timestamp = timestamp;
         if (timestampMs !== undefined) item.timestampMs = timestampMs;
         if (state.model) item.model = state.model;
-        pushNew(item);
+        pushItem(state, item);
       } else if (type === "mcp_server_failed") {
         const server =
           typeof record.server_name === "string" ? record.server_name : "mcp";
@@ -285,7 +266,7 @@ function applyGrokLines(
         };
         if (timestamp) item.timestamp = timestamp;
         if (timestampMs !== undefined) item.timestampMs = timestampMs;
-        pushNew(item);
+        pushItem(state, item);
       }
       continue;
     }
@@ -327,7 +308,7 @@ function applyGrokLines(
       if (timestamp) item.timestamp = timestamp;
       if (timestampMs !== undefined) item.timestampMs = timestampMs;
       if (classified.interAgent) item.interAgent = classified.interAgent;
-      pushNew(item);
+      pushItem(state, item);
       continue;
     }
 
@@ -351,7 +332,7 @@ function applyGrokLines(
         if (timestampMs !== undefined) item.timestampMs = timestampMs;
         if (state.model) item.model = state.model;
         if (signals.length > 0) item.signals = signals;
-        pushNew(item);
+        pushItem(state, item);
       } else if (hasEncrypted) {
         const opaqueReason =
           "Encrypted reasoning block (summary withheld by provider)";
@@ -368,7 +349,7 @@ function applyGrokLines(
         if (timestamp) item.timestamp = timestamp;
         if (timestampMs !== undefined) item.timestampMs = timestampMs;
         if (state.model) item.model = state.model;
-        pushNew(item);
+        pushItem(state, item);
       }
       continue;
     }
@@ -395,7 +376,7 @@ function applyGrokLines(
         if (timestampMs !== undefined) thinkItem.timestampMs = timestampMs;
         if (model) thinkItem.model = model;
         if (signals.length > 0) thinkItem.signals = signals;
-        pushNew(thinkItem);
+        pushItem(state, thinkItem);
       }
 
       const text = extractTextContent(record.content).trim();
@@ -409,7 +390,7 @@ function applyGrokLines(
         if (timestamp) asstItem.timestamp = timestamp;
         if (timestampMs !== undefined) asstItem.timestampMs = timestampMs;
         if (model) asstItem.model = model;
-        pushNew(asstItem);
+        pushItem(state, asstItem);
       }
 
       const toolCalls = Array.isArray(record.tool_calls)
@@ -456,13 +437,9 @@ function applyGrokLines(
 
         const existingIdx = state.toolIndexByCallId.get(callId);
         if (existingIdx !== undefined) {
-          state.items[existingIdx] = item;
-          if (!touchedSet.has(existingIdx)) {
-            touched.push(item);
-            touchedSet.add(existingIdx);
-          }
+          replaceItem(state, existingIdx, item);
         } else {
-          const idx = pushNew(item);
+          const idx = pushItem(state, item);
           state.toolIndexByCallId.set(callId, idx);
         }
       }
@@ -489,22 +466,11 @@ function applyGrokLines(
             ...targetItem,
             tool: updatedTool,
           };
-          state.items[idx] = updatedItem;
-          if (!touchedSet.has(idx)) {
-            touched.push(updatedItem);
-            touchedSet.add(idx);
-          } else {
-            const existingTouched = touched.findIndex(
-              (t) => t.id === updatedItem.id,
-            );
-            if (existingTouched >= 0) touched[existingTouched] = updatedItem;
-          }
+          replaceItem(state, idx, updatedItem);
         }
       }
     }
   }
-
-  return touched;
 }
 
 function buildGrokSummary(state: GrokParseState): SessionSummary {
@@ -554,14 +520,29 @@ export function summarizeGrokFile(
     };
   }
 
-  const parsed = parseGrokFile(filePath, grokDir);
-  if (!parsed) return null;
-  SUMMARY_CACHE.set(filePath, {
-    mtimeMs: st.mtimeMs,
-    size: st.size,
-    summary: parsed.summary,
-  });
-  return parsed.summary;
+  return openGrokSession(filePath, grokDir, false)?.summary ?? null;
+}
+
+function openGrokSession(
+  filePath: string,
+  grokDir: string,
+  isOpen: boolean,
+): { state: GrokParseState; summary: SessionSummary } | null {
+  const st = safeStat(filePath);
+  if (!st || !st.isFile()) return null;
+
+  const eventsMeta = readSiblingEventsMeta(filePath);
+  const state = STATES.update(
+    filePath,
+    grokDir,
+    st,
+    (target, lines) => applyGrokLines(target, lines, eventsMeta),
+    isOpen,
+  );
+  const summary = buildGrokSummary(state);
+  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
+  SUMMARY_CACHE.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, summary });
+  return { state, summary };
 }
 
 export function parseGrokFile(
@@ -572,47 +553,9 @@ export function parseGrokFile(
   items: TraceItem[];
   byteOffset: number;
 } | null {
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) return null;
-
-  const eventsMeta = readSiblingEventsMeta(filePath);
-  const cacheKey = `${grokDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  if (!state || state.byteOffset > st.size) {
-    state = {
-      filePath,
-      rootDir: grokDir,
-      byteOffset: 0,
-      mtimeMs: st.mtimeMs,
-      lineIndex: 0,
-      items: [],
-      toolIndexByCallId: new Map(),
-    };
-  }
-
-  if (state.byteOffset < st.size) {
-    const chunk = readCompleteLinesFromOffset(filePath, state.byteOffset);
-    if (chunk.reset) {
-      state.items = [];
-      state.toolIndexByCallId.clear();
-      state.lineIndex = 0;
-    }
-    applyGrokLines(state, chunk.lines, eventsMeta);
-    state.byteOffset = chunk.nextByteOffset;
-    state.mtimeMs = chunk.mtimeMs;
-  } else {
-    state.mtimeMs = st.mtimeMs;
-  }
-
-  putStateCache(cacheKey, state);
-  const summary = buildGrokSummary(state);
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-  SUMMARY_CACHE.set(filePath, {
-    mtimeMs: st.mtimeMs,
-    size: st.size,
-    summary,
-  });
-
+  const session = openGrokSession(filePath, grokDir, true);
+  if (!session) return null;
+  const { state, summary } = session;
   return {
     summary,
     items: state.items.map(cloneTraceItem),
@@ -629,77 +572,11 @@ export function readGrokIncremental(
   summary: SessionSummary;
   byteOffset: number;
 } | null {
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) return null;
-
-  const eventsMeta = readSiblingEventsMeta(filePath);
-  const cacheKey = `${grokDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  let deltaItems: TraceItem[] = [];
-
-  if (state && state.byteOffset === fromByteOffset && st.size >= fromByteOffset) {
-    if (st.size > fromByteOffset) {
-      const chunk = readCompleteLinesFromOffset(filePath, fromByteOffset);
-      deltaItems = applyGrokLines(state, chunk.lines, eventsMeta);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      state.mtimeMs = st.mtimeMs;
-    }
-  } else {
-    state = {
-      filePath,
-      rootDir: grokDir,
-      byteOffset: 0,
-      mtimeMs: st.mtimeMs,
-      lineIndex: 0,
-      items: [],
-      toolIndexByCallId: new Map(),
-    };
-    if (fromByteOffset > 0 && fromByteOffset <= st.size) {
-      const prefixBuf = Buffer.allocUnsafe(fromByteOffset);
-      const fd = fs.openSync(filePath, "r");
-      let read = 0;
-      try {
-        while (read < fromByteOffset) {
-          const n = fs.readSync(fd, prefixBuf, read, fromByteOffset - read, read);
-          if (n <= 0) break;
-          read += n;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-      const prefixLines = prefixBuf
-        .subarray(0, read)
-        .toString("utf8")
-        .split(/\r?\n/)
-        .filter(Boolean);
-      applyGrokLines(state, prefixLines, eventsMeta);
-      state.byteOffset = read;
-
-      const chunk = readCompleteLinesFromOffset(filePath, read);
-      deltaItems = applyGrokLines(state, chunk.lines, eventsMeta);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      const chunk = readCompleteLinesFromOffset(filePath, 0);
-      deltaItems = applyGrokLines(state, chunk.lines, eventsMeta);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    }
-  }
-
-  putStateCache(cacheKey, state);
-  const summary = buildGrokSummary(state);
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-  SUMMARY_CACHE.set(filePath, {
-    mtimeMs: st.mtimeMs,
-    size: st.size,
-    summary,
-  });
-
+  const session = openGrokSession(filePath, grokDir, true);
+  if (!session) return null;
+  const { state, summary } = session;
   return {
-    items: deltaItems.map(cloneTraceItem),
+    items: itemsChangedSince(state, fromByteOffset),
     summary,
     byteOffset: state.byteOffset,
   };

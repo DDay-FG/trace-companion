@@ -326,3 +326,63 @@ describe("teamup runs", () => {
     expect(delta!.items.map((i) => i.text)).toEqual(["Constructed thought two"]);
   });
 });
+
+describe("Reading a file that grows", () => {
+  const assistant = (second: number, text: string) => ({
+    type: "assistant",
+    timestamp: `2026-12-06T14:00:0${second}.000Z`,
+    message: { role: "assistant", content: [{ type: "text", text }] },
+  });
+
+  test("returns only the items that changed after the offset of the reader", async () => {
+    const file = path.join(roots.claudeDir, "-home-alice-projects-demo", "grow-1.jsonl");
+    // One line is longer than the read buffer, and one uses Windows line ends.
+    const long = "é".repeat(5 * 1024 * 1024);
+    writeJsonl(file, [
+      assistant(0, "First"),
+      {
+        type: "assistant",
+        timestamp: "2026-12-06T14:00:01.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tool-1", name: "Bash", input: { command: "ls" } }],
+        },
+      },
+      assistant(2, long),
+    ]);
+    fs.appendFileSync(file, `${JSON.stringify(assistant(3, "Fourth"))}\r\n\r\n`);
+    const opened = await openSession(file, "claude");
+    expect(opened.items.map((i) => i.text)).toEqual(["First", "ls", long, "Fourth"]);
+    expect(opened.byteOffset).toBe(fs.statSync(file).size);
+
+    // The last line is cut in the middle of a two-byte character.
+    const next = Buffer.from(`${JSON.stringify(assistant(5, "Café"))}\n`);
+    const cut = next.indexOf("é") + 1;
+    const result = {
+      type: "user",
+      timestamp: "2026-12-06T14:00:04.000Z",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tool-1", content: "a.txt" }],
+      },
+    };
+    fs.appendFileSync(file, `${JSON.stringify(result)}\n`);
+    fs.appendFileSync(file, next.subarray(0, cut));
+    await listSessions({ roots, provider: "claude" });
+    const first = (await readIncremental(opened.summary.id, opened.byteOffset, { roots }))!;
+    expect(first.items.map((i) => [i.id, i.tool?.outputPreview])).toEqual([
+      ["tool:tool-1", "a.txt"],
+    ]);
+
+    fs.appendFileSync(file, next.subarray(cut));
+    await listSessions({ roots, provider: "claude" });
+    const second = (await readIncremental(opened.summary.id, first.byteOffset, { roots }))!;
+    expect(second.items.map((i) => i.text)).toEqual(["Café"]);
+    expect(second.byteOffset).toBe(fs.statSync(file).size);
+
+    // A shorter file is a new file.
+    writeJsonl(file, [assistant(6, "Again")]);
+    const third = (await readIncremental(opened.summary.id, second.byteOffset, { roots }))!;
+    expect(third.items.map((i) => i.text)).toEqual(["Again"]);
+  });
+});

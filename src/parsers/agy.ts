@@ -3,7 +3,6 @@ import path from "node:path";
 import { detectSignals } from "../shared/signals.ts";
 import type { SessionSummary, ToolEvent, TraceItem } from "../shared/types.ts";
 import {
-  buildSummaryFromItems,
   classifyPromptOrigin,
   classifyToolInterAgent,
   cleanTitle,
@@ -14,14 +13,18 @@ import {
   encodeSessionId,
   formatInputPreview,
   isActiveFromMtime,
+  itemsChangedSince,
   normalizeItemTimestamps,
+  ParseStateCache,
   parseTimestampMs,
-  readCompleteLinesFromOffset,
+  pushItem,
+  replaceItem,
   safeReaddir,
   safeStat,
   SUBAGENT_WORKING_WINDOW_MS,
   summarizeToolCall,
   truncatePreview,
+  type ParseState,
 } from "./common.ts";
 
 export type AgyDiscoveredFile = {
@@ -72,13 +75,7 @@ type AgySwarmIndex = {
   workerByBrainId: Map<string, AgySwarmWorkerMeta>;
 };
 
-type AgyParseState = {
-  filePath: string;
-  rootDir: string;
-  byteOffset: number;
-  mtimeMs: number;
-  lineIndex: number;
-  items: TraceItem[];
+type AgyParseState = ParseState & {
   pendingToolQueue: number[];
   invokedSubagentNames: Map<number, string>;
   invokedSubagents: Map<string, string>;
@@ -108,10 +105,21 @@ type CachedBaseSummary = {
   thinkingChars: number;
   toolCount: number;
   signalCount: number;
+  invokedSubagents: Map<string, string>;
 };
 
 const BASE_SUMMARY_CACHE = new Map<string, CachedBaseSummary>();
-const STATE_CACHE = new Map<string, AgyParseState>();
+const STATES = new ParseStateCache<AgyParseState>((base) => ({
+  ...base,
+  pendingToolQueue: [],
+  invokedSubagentNames: new Map(),
+  invokedSubagents: new Map(),
+  detectedSubagent: false,
+  sawCoordinatorSwarmControl: false,
+  sawUserInputBeforeParentMessage: false,
+  lastToolWasSwarmWait: false,
+  itemIds: new Set(),
+}));
 const DIRECT_SUBAGENT_PARENTS = new Map<
   string,
   { coordBrainId: string; coordLogPath: string; name: string }
@@ -124,7 +132,6 @@ const HEADER_SUBAGENT_CACHE = new Map<
     info: { coordBrainId: string; coordLogPath?: string; name: string } | null;
   }
 >();
-const MAX_STATE_CACHE = 32;
 
 const SENDER_UUID_RE =
   /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
@@ -237,15 +244,6 @@ function peekDirectSubagentFromHeader(
   return info;
 }
 
-function putStateCache(key: string, state: AgyParseState): void {
-  if (STATE_CACHE.has(key)) STATE_CACHE.delete(key);
-  STATE_CACHE.set(key, state);
-  if (STATE_CACHE.size > MAX_STATE_CACHE) {
-    const oldest = STATE_CACHE.keys().next().value;
-    if (oldest !== undefined) STATE_CACHE.delete(oldest);
-  }
-}
-
 export function resolveAgyLogPath(agyDir: string, brainId: string): string {
   const logsDir = path.join(agyDir, brainId, ".system_generated", "logs");
   const fullPath = path.join(logsDir, "transcript_full.jsonl");
@@ -264,7 +262,7 @@ function existingAgyLogPath(agyDir: string, brainId: string): string | null {
   return null;
 }
 
-function loadAgySwarmIndex(agyDir: string): AgySwarmIndex {
+export function loadAgySwarmIndex(agyDir: string): AgySwarmIndex {
   const coordinators = new Map<string, AgySwarmCoordinatorMeta>();
   const workerByBrainId = new Map<string, AgySwarmWorkerMeta>();
   const brains = safeReaddir(agyDir);
@@ -589,7 +587,7 @@ function extractAgySystemMessageBody(raw: string): string {
 function resolveAgySenderName(
   rawSender: string,
   selfBrainId: string,
-  swarmIndex?: AgySwarmIndex,
+  swarmIndex: AgySwarmIndex,
 ): string {
   const trimmed = rawSender.trim();
   if (!trimmed) return "agent";
@@ -613,11 +611,9 @@ function resolveAgySenderName(
 
 function applyAgyLines(
   state: AgyParseState,
-  lines: string[],
-  swarmIndex?: AgySwarmIndex,
-): TraceItem[] {
-  const touched: TraceItem[] = [];
-  const touchedSet = new Set<number>();
+  lines: Iterable<string>,
+  swarmIndex: AgySwarmIndex,
+): void {
   const selfBrainId = extractBrainId(state.filePath, state.rootDir);
   const workerMeta = swarmIndex?.workerByBrainId.get(selfBrainId);
   const directParent = DIRECT_SUBAGENT_PARENTS.get(
@@ -651,11 +647,7 @@ function applyAgyLines(
       if (item.tool) item.tool.id = `${baseToolId}~${n}`;
     }
     state.itemIds.add(item.id);
-    const idx = state.items.length;
-    state.items.push(item);
-    touched.push(item);
-    touchedSet.add(idx);
-    return idx;
+    return pushItem(state, item);
   };
 
   for (const line of lines) {
@@ -1027,16 +1019,7 @@ function applyAgyLines(
             ...targetItem,
             tool: updatedTool,
           };
-          state.items[idx] = updatedItem;
-          if (!touchedSet.has(idx)) {
-            touched.push(updatedItem);
-            touchedSet.add(idx);
-          } else {
-            const existingTouched = touched.findIndex(
-              (t) => t.id === updatedItem.id,
-            );
-            if (existingTouched >= 0) touched[existingTouched] = updatedItem;
-          }
+          replaceItem(state, idx, updatedItem);
         }
       } else if (isError && combined.trim()) {
         const item: TraceItem = {
@@ -1067,75 +1050,36 @@ function applyAgyLines(
       pushNew(item);
     }
   }
-
-  return touched;
 }
 
-function ensureAgyState(
+function updateAgyState(
   filePath: string,
   agyDir: string,
   st: fs.Stats,
-  swarmIndex?: AgySwarmIndex,
+  swarmIndex: AgySwarmIndex,
+  isOpen: boolean,
 ): AgyParseState {
-  const cacheKey = `${agyDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  if (!state || state.byteOffset > st.size) {
-    state = {
-      filePath,
-      rootDir: agyDir,
-      byteOffset: 0,
-      mtimeMs: st.mtimeMs,
-      lineIndex: 0,
-      items: [],
-      pendingToolQueue: [],
-      invokedSubagentNames: new Map(),
-      invokedSubagents: new Map(),
-      detectedSubagent: false,
-      sawCoordinatorSwarmControl: false,
-      sawUserInputBeforeParentMessage: false,
-      lastToolWasSwarmWait: false,
-      itemIds: new Set(),
-    };
-  }
-
-  if (state.byteOffset < st.size) {
-    const chunk = readCompleteLinesFromOffset(filePath, state.byteOffset);
-    if (chunk.reset) {
-      state.items = [];
-      state.pendingToolQueue = [];
-      state.invokedSubagentNames.clear();
-      state.invokedSubagents.clear();
-      state.detectedSubagent = false;
-      state.detectedSubagentLabel = undefined;
-      state.sawCoordinatorSwarmControl = false;
-      state.sawUserInputBeforeParentMessage = false;
-      state.lastToolWasSwarmWait = false;
-      state.itemIds.clear();
-      state.lineIndex = 0;
-    }
-    applyAgyLines(state, chunk.lines, swarmIndex);
-    state.byteOffset = chunk.nextByteOffset;
-    state.mtimeMs = chunk.mtimeMs;
-  } else {
-    state.mtimeMs = st.mtimeMs;
-  }
-
-  putStateCache(cacheKey, state);
-  return state;
+  return STATES.update(
+    filePath,
+    agyDir,
+    st,
+    (state, lines) => applyAgyLines(state, lines, swarmIndex),
+    isOpen,
+  );
 }
 
 function getBaseSummaryForExistingFile(
   filePath: string,
   agyDir: string,
   st: fs.Stats,
-  swarmIndex?: AgySwarmIndex,
+  swarmIndex: AgySwarmIndex,
 ): CachedBaseSummary {
   const cached = BASE_SUMMARY_CACHE.get(filePath);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
     return cached;
   }
 
-  const state = ensureAgyState(filePath, agyDir, st, swarmIndex);
+  const state = updateAgyState(filePath, agyDir, st, swarmIndex, false);
   const brainId = extractBrainId(filePath, agyDir);
   const project = state.project
     ? deriveProjectName(state.project)
@@ -1170,6 +1114,7 @@ function getBaseSummaryForExistingFile(
     thinkingChars,
     toolCount,
     signalCount,
+    invokedSubagents: state.invokedSubagents,
   };
   BASE_SUMMARY_CACHE.set(filePath, base);
   return base;
@@ -1178,8 +1123,8 @@ function getBaseSummaryForExistingFile(
 function buildWorkerSummary(
   worker: AgySwarmWorkerMeta,
   agyDir: string,
-  coordContext?: { project?: string; cwd?: string },
-  swarmIndex?: AgySwarmIndex,
+  coordContext: { project?: string; cwd?: string },
+  swarmIndex: AgySwarmIndex,
 ): SessionSummary {
   const id = encodeSessionId("agy", worker.workerLogPath, agyDir);
   const parentSessionId = encodeSessionId("agy", worker.coordLogPath, agyDir);
@@ -1285,7 +1230,7 @@ function buildCoordinatorSubagents(
   coordContext: {
     project?: string;
     cwd?: string;
-    invokedSubagents?: Map<string, string>;
+    invokedSubagents: Map<string, string>;
   },
 ): {
   subagents: SessionSummary[];
@@ -1322,7 +1267,7 @@ function buildCoordinatorSubagents(
 
   // Merge direct invoke_subagent children not already represented in members.json
   const mergedDirectChildren = new Map<string, string>(
-    coordContext.invokedSubagents ?? [],
+    coordContext.invokedSubagents,
   );
   const dirPrefix = `${agyDir}::`;
   for (const [cacheKey, entry] of DIRECT_SUBAGENT_PARENTS) {
@@ -1397,38 +1342,43 @@ function buildCoordinatorSubagents(
   };
 }
 
+function summarizeWorker(
+  worker: AgySwarmWorkerMeta,
+  agyDir: string,
+  swarmIndex: AgySwarmIndex,
+): SessionSummary {
+  const coordSt = safeStat(worker.coordLogPath);
+  const coordBase =
+    coordSt && coordSt.isFile()
+      ? getBaseSummaryForExistingFile(
+          worker.coordLogPath,
+          agyDir,
+          coordSt,
+          swarmIndex,
+        )
+      : undefined;
+  return buildWorkerSummary(
+    worker,
+    agyDir,
+    { project: coordBase?.project, cwd: coordBase?.cwd },
+    swarmIndex,
+  );
+}
+
 function buildAgySummaryWithSwarm(
   filePath: string,
   agyDir: string,
   base: CachedBaseSummary,
   swarmIndex: AgySwarmIndex,
-  invokedSubagents?: Map<string, string>,
 ): { summary: SessionSummary; subagents: SessionSummary[] } {
   const brainId = extractBrainId(filePath, agyDir);
 
-  // Worker path
   const workerMeta = swarmIndex.workerByBrainId.get(brainId);
   if (workerMeta) {
-    const coordSt = safeStat(workerMeta.coordLogPath);
-    const coordBase =
-      coordSt && coordSt.isFile()
-        ? getBaseSummaryForExistingFile(
-            workerMeta.coordLogPath,
-            agyDir,
-            coordSt,
-            swarmIndex,
-          )
-        : undefined;
-    const summary = buildWorkerSummary(
-      workerMeta,
-      agyDir,
-      {
-        project: coordBase?.project,
-        cwd: coordBase?.cwd,
-      },
-      swarmIndex,
-    );
-    return { summary, subagents: [] };
+    return {
+      summary: summarizeWorker(workerMeta, agyDir, swarmIndex),
+      subagents: [],
+    };
   }
 
   // Direct invoke_subagent child path
@@ -1470,7 +1420,7 @@ function buildAgySummaryWithSwarm(
     {
       project: base.project,
       cwd: base.cwd,
-      invokedSubagents,
+      invokedSubagents: base.invokedSubagents,
     },
   );
 
@@ -1508,43 +1458,43 @@ function buildAgySummaryWithSwarm(
 export function summarizeAgyFile(
   filePath: string,
   agyDir: string,
+  swarmIndex = loadAgySwarmIndex(agyDir),
 ): SessionSummary | null {
+  const st = safeStat(filePath);
+  if (!st || !st.isFile()) {
+    const worker = swarmIndex.workerByBrainId.get(extractBrainId(filePath, agyDir));
+    return worker ? summarizeWorker(worker, agyDir, swarmIndex) : null;
+  }
+  const base = getBaseSummaryForExistingFile(filePath, agyDir, st, swarmIndex);
+  return buildAgySummaryWithSwarm(filePath, agyDir, base, swarmIndex).summary;
+}
+
+function openAgySession(
+  filePath: string,
+  agyDir: string,
+): {
+  state: AgyParseState | null;
+  summary: SessionSummary;
+  subagents: SessionSummary[];
+} | null {
   const swarmIndex = loadAgySwarmIndex(agyDir);
   const st = safeStat(filePath);
   if (!st || !st.isFile()) {
-    const brainId = extractBrainId(filePath, agyDir);
-    const workerMeta = swarmIndex.workerByBrainId.get(brainId);
-    if (!workerMeta) return null;
-    const coordSt = safeStat(workerMeta.coordLogPath);
-    const coordBase =
-      coordSt && coordSt.isFile()
-        ? getBaseSummaryForExistingFile(
-            workerMeta.coordLogPath,
-            agyDir,
-            coordSt,
-            swarmIndex,
-          )
-        : undefined;
-    return buildWorkerSummary(
-      workerMeta,
-      agyDir,
-      {
-        project: coordBase?.project,
-        cwd: coordBase?.cwd,
-      },
-      swarmIndex,
-    );
+    // A new worker is in the swarm list before its transcript is on disk.
+    const summary = summarizeAgyFile(filePath, agyDir, swarmIndex);
+    return summary && { state: null, summary, subagents: [] };
   }
 
+  const state = updateAgyState(filePath, agyDir, st, swarmIndex, true);
   const base = getBaseSummaryForExistingFile(filePath, agyDir, st, swarmIndex);
-  const cachedState = STATE_CACHE.get(`${agyDir}::${filePath}`);
-  return buildAgySummaryWithSwarm(
+  const { summary, subagents } = buildAgySummaryWithSwarm(
     filePath,
     agyDir,
     base,
     swarmIndex,
-    cachedState?.invokedSubagents,
-  ).summary;
+  );
+  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
+  return { state, summary, subagents };
 }
 
 export function parseAgyFile(
@@ -1556,53 +1506,13 @@ export function parseAgyFile(
   byteOffset: number;
   subagents: SessionSummary[];
 } | null {
-  const swarmIndex = loadAgySwarmIndex(agyDir);
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) {
-    const brainId = extractBrainId(filePath, agyDir);
-    const workerMeta = swarmIndex.workerByBrainId.get(brainId);
-    if (!workerMeta) return null;
-    const coordSt = safeStat(workerMeta.coordLogPath);
-    const coordBase =
-      coordSt && coordSt.isFile()
-        ? getBaseSummaryForExistingFile(
-            workerMeta.coordLogPath,
-            agyDir,
-            coordSt,
-            swarmIndex,
-          )
-        : undefined;
-    return {
-      summary: buildWorkerSummary(
-        workerMeta,
-        agyDir,
-        {
-          project: coordBase?.project,
-          cwd: coordBase?.cwd,
-        },
-        swarmIndex,
-      ),
-      items: [],
-      byteOffset: 0,
-      subagents: [],
-    };
-  }
-
-  const state = ensureAgyState(filePath, agyDir, st, swarmIndex);
-  const base = getBaseSummaryForExistingFile(filePath, agyDir, st, swarmIndex);
-  const { summary, subagents } = buildAgySummaryWithSwarm(
-    filePath,
-    agyDir,
-    base,
-    swarmIndex,
-    state.invokedSubagents,
-  );
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-
+  const session = openAgySession(filePath, agyDir);
+  if (!session) return null;
+  const { state, summary, subagents } = session;
   return {
     summary,
-    items: state.items.map(cloneTraceItem),
-    byteOffset: state.byteOffset,
+    items: state?.items.map(cloneTraceItem) ?? [],
+    byteOffset: state?.byteOffset ?? 0,
     subagents,
   };
 }
@@ -1617,116 +1527,13 @@ export function readAgyIncremental(
   byteOffset: number;
   subagents: SessionSummary[];
 } | null {
-  const swarmIndex = loadAgySwarmIndex(agyDir);
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) {
-    const brainId = extractBrainId(filePath, agyDir);
-    const workerMeta = swarmIndex.workerByBrainId.get(brainId);
-    if (!workerMeta) return null;
-    const coordSt = safeStat(workerMeta.coordLogPath);
-    const coordBase =
-      coordSt && coordSt.isFile()
-        ? getBaseSummaryForExistingFile(
-            workerMeta.coordLogPath,
-            agyDir,
-            coordSt,
-            swarmIndex,
-          )
-        : undefined;
-    return {
-      items: [],
-      summary: buildWorkerSummary(
-        workerMeta,
-        agyDir,
-        {
-          project: coordBase?.project,
-          cwd: coordBase?.cwd,
-        },
-        swarmIndex,
-      ),
-      byteOffset: 0,
-      subagents: [],
-    };
-  }
-
-  const cacheKey = `${agyDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  let deltaItems: TraceItem[] = [];
-
-  if (state && state.byteOffset === fromByteOffset && st.size >= fromByteOffset) {
-    if (st.size > fromByteOffset) {
-      const chunk = readCompleteLinesFromOffset(filePath, fromByteOffset);
-      deltaItems = applyAgyLines(state, chunk.lines, swarmIndex);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      state.mtimeMs = st.mtimeMs;
-    }
-  } else {
-    state = {
-      filePath,
-      rootDir: agyDir,
-      byteOffset: 0,
-      mtimeMs: st.mtimeMs,
-      lineIndex: 0,
-      items: [],
-      pendingToolQueue: [],
-      invokedSubagentNames: new Map(),
-      invokedSubagents: new Map(),
-      detectedSubagent: false,
-      sawCoordinatorSwarmControl: false,
-      sawUserInputBeforeParentMessage: false,
-      lastToolWasSwarmWait: false,
-      itemIds: new Set(),
-    };
-    if (fromByteOffset > 0 && fromByteOffset <= st.size) {
-      const prefixBuf = Buffer.allocUnsafe(fromByteOffset);
-      const fd = fs.openSync(filePath, "r");
-      let read = 0;
-      try {
-        while (read < fromByteOffset) {
-          const n = fs.readSync(fd, prefixBuf, read, fromByteOffset - read, read);
-          if (n <= 0) break;
-          read += n;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-      const prefixLines = prefixBuf
-        .subarray(0, read)
-        .toString("utf8")
-        .split(/\r?\n/)
-        .filter(Boolean);
-      applyAgyLines(state, prefixLines, swarmIndex);
-      state.byteOffset = read;
-
-      const chunk = readCompleteLinesFromOffset(filePath, read);
-      deltaItems = applyAgyLines(state, chunk.lines, swarmIndex);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      const chunk = readCompleteLinesFromOffset(filePath, 0);
-      deltaItems = applyAgyLines(state, chunk.lines, swarmIndex);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    }
-  }
-
-  putStateCache(cacheKey, state);
-  const base = getBaseSummaryForExistingFile(filePath, agyDir, st, swarmIndex);
-  const { summary, subagents } = buildAgySummaryWithSwarm(
-    filePath,
-    agyDir,
-    base,
-    swarmIndex,
-    state.invokedSubagents,
-  );
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-
+  const session = openAgySession(filePath, agyDir);
+  if (!session) return null;
+  const { state, summary, subagents } = session;
   return {
-    items: deltaItems.map(cloneTraceItem),
+    items: state ? itemsChangedSince(state, fromByteOffset) : [],
     summary,
-    byteOffset: state.byteOffset,
+    byteOffset: state?.byteOffset ?? 0,
     subagents,
   };
 }

@@ -15,14 +15,18 @@ import {
   extractTextContent,
   formatInputPreview,
   isActiveFromMtime,
+  itemsChangedSince,
   normalizeItemTimestamps,
+  ParseStateCache,
   parseTimestampMs,
-  readCompleteLinesFromOffset,
+  pushItem,
+  replaceItem,
   safeReaddir,
   safeStat,
   SUBAGENT_WORKING_WINDOW_MS,
   summarizeToolCall,
   truncatePreview,
+  type ParseState,
 } from "./common.ts";
 
 export type CodexDiscoveredFile = {
@@ -54,13 +58,7 @@ type CodexIndex = {
   metaByFile: Map<string, CodexHeaderMeta>;
 };
 
-type CodexParseState = {
-  filePath: string;
-  rootDir: string;
-  byteOffset: number;
-  mtimeMs: number;
-  lineIndex: number;
-  items: TraceItem[];
+type CodexParseState = ParseState & {
   toolIndexByCallId: Map<string, number>;
   seenUserTexts: Set<string>;
   seenReasoningKeys: Set<string>;
@@ -93,17 +91,35 @@ const HEADER_META_CACHE = new Map<
 >();
 const INDEX_CACHE = new Map<string, CodexIndex>();
 const INDEX_TTL_MS = 1500;
-const STATE_CACHE = new Map<string, CodexParseState>();
-const MAX_STATE_CACHE = 24;
-
-function putStateCache(key: string, state: CodexParseState): void {
-  if (STATE_CACHE.has(key)) STATE_CACHE.delete(key);
-  STATE_CACHE.set(key, state);
-  if (STATE_CACHE.size > MAX_STATE_CACHE) {
-    const oldest = STATE_CACHE.keys().next().value;
-    if (oldest !== undefined) STATE_CACHE.delete(oldest);
+function isIgnoredCodexLine(head: string): boolean {
+  if (
+    head.includes('"world_state"') ||
+    head.includes('"compacted"') ||
+    head.includes('"token_usage_record"') ||
+    head.includes('"additional_tools"') ||
+    head.includes('"token_count"')
+  ) {
+    return true;
   }
+  // Codex repeats tool calls and messages as completed items. Only these two add something.
+  const itemType = /"type":"item_completed".*?"item":\{"type":"(\w+)"/.exec(head)?.[1];
+  return Boolean(itemType && itemType !== "UserMessage" && itemType !== "Reasoning");
 }
+
+const STATES = new ParseStateCache<CodexParseState>(
+  (base) => ({
+    ...base,
+    toolIndexByCallId: new Map(),
+    seenUserTexts: new Set(),
+    seenReasoningKeys: new Set(),
+    reasoningIndexById: new Map(),
+    hasPrimarySessionMeta: false,
+    isSubagent: false,
+    isHeadlessExec: false,
+    firstPromptWasInherited: false,
+  }),
+  isIgnoredCodexLine,
+);
 
 function formatCodexAgentName(parts: {
   agentNickname?: string;
@@ -342,15 +358,6 @@ export function discoverCodexFiles(
 
 function isRelevantCodexLine(line: string): boolean {
   const head = line.slice(0, 260);
-  if (
-    head.includes('"world_state"') ||
-    head.includes('"compacted"') ||
-    head.includes('"token_usage_record"') ||
-    head.includes('"additional_tools"') ||
-    head.includes('"token_count"')
-  ) {
-    return false;
-  }
   return (
     head.includes('"reasoning"') ||
     head.includes('"Reasoning"') ||
@@ -437,52 +444,7 @@ function detectToolOutputError(outputText: string, payload: Record<string, unkno
   return false;
 }
 
-function createEmptyCodexState(
-  filePath: string,
-  codexDir: string,
-  mtimeMs: number,
-): CodexParseState {
-  return {
-    filePath,
-    rootDir: codexDir,
-    byteOffset: 0,
-    mtimeMs,
-    lineIndex: 0,
-    items: [],
-    toolIndexByCallId: new Map(),
-    seenUserTexts: new Set(),
-    seenReasoningKeys: new Set(),
-    reasoningIndexById: new Map(),
-    hasPrimarySessionMeta: false,
-    isSubagent: false,
-    isHeadlessExec: false,
-    firstPromptWasInherited: false,
-  };
-}
-
-function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
-  const touched: TraceItem[] = [];
-  const touchedSet = new Set<number>();
-
-  const pushNew = (item: TraceItem): number => {
-    const idx = state.items.length;
-    state.items.push(item);
-    touched.push(item);
-    touchedSet.add(idx);
-    return idx;
-  };
-
-  const replaceAt = (idx: number, item: TraceItem): void => {
-    state.items[idx] = item;
-    if (!touchedSet.has(idx)) {
-      touched.push(item);
-      touchedSet.add(idx);
-    } else {
-      const ti = touched.findIndex((t) => t.id === item.id);
-      if (ti >= 0) touched[ti] = item;
-    }
-  };
-
+function applyCodexLines(state: CodexParseState, lines: Iterable<string>): void {
   const emitThinking = (params: {
     lineIdx: number;
     reasonId?: string;
@@ -517,7 +479,7 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
             upgraded.model = state.model ?? existing.model;
           }
           if (signals.length > 0) upgraded.signals = signals;
-          replaceAt(existingIdx, upgraded);
+          replaceItem(state, existingIdx, upgraded);
         }
         return;
       }
@@ -540,7 +502,7 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
     if (state.model) item.model = state.model;
     if (signals.length > 0) item.signals = signals;
 
-    const idx = pushNew(item);
+    const idx = pushItem(state, item);
     if (reasonId) {
       state.reasoningIndexById.set(reasonId, idx);
     }
@@ -627,7 +589,7 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
     if (timestampMs !== undefined) item.timestampMs = timestampMs;
     if (classified.subagentLabel) item.subagentLabel = classified.subagentLabel;
     if (classified.interAgent) item.interAgent = classified.interAgent;
-    pushNew(item);
+    pushItem(state, item);
   };
 
   for (const line of lines) {
@@ -857,7 +819,7 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
         if (timestamp) item.timestamp = timestamp;
         if (timestampMs !== undefined) item.timestampMs = timestampMs;
         if (state.model) item.model = state.model;
-        pushNew(item);
+        pushItem(state, item);
       }
       continue;
     }
@@ -900,9 +862,9 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
 
       const existingIdx = state.toolIndexByCallId.get(callId);
       if (existingIdx !== undefined) {
-        replaceAt(existingIdx, item);
+        replaceItem(state, existingIdx, item);
       } else {
-        const idx = pushNew(item);
+        const idx = pushItem(state, item);
         state.toolIndexByCallId.set(callId, idx);
       }
       continue;
@@ -936,7 +898,7 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
           };
           if (timestamp) item.timestamp = timestamp;
           if (timestampMs !== undefined) item.timestampMs = timestampMs;
-          pushNew(item);
+          pushItem(state, item);
         }
         continue;
       }
@@ -960,7 +922,7 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
             ...targetItem,
             tool: updatedTool,
           };
-          replaceAt(idx, updatedItem);
+          replaceItem(state, idx, updatedItem);
         }
       }
       continue;
@@ -1006,11 +968,9 @@ function applyCodexLines(state: CodexParseState, lines: string[]): TraceItem[] {
       if (timestamp) item.timestamp = timestamp;
       if (timestampMs !== undefined) item.timestampMs = timestampMs;
       if (author) item.subagentId = author;
-      pushNew(item);
+      pushItem(state, item);
     }
   }
-
-  return touched;
 }
 
 function summarizeCodexSubagents(
@@ -1101,33 +1061,6 @@ function withCodexActivity(
   return out;
 }
 
-function ensureCodexState(
-  filePath: string,
-  codexDir: string,
-  st: fs.Stats,
-): CodexParseState {
-  const cacheKey = `${codexDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  if (!state || state.byteOffset > st.size) {
-    state = createEmptyCodexState(filePath, codexDir, st.mtimeMs);
-  }
-
-  if (state.byteOffset < st.size) {
-    const chunk = readCompleteLinesFromOffset(filePath, state.byteOffset);
-    if (chunk.reset) {
-      state = createEmptyCodexState(filePath, codexDir, chunk.mtimeMs);
-    }
-    applyCodexLines(state, chunk.lines);
-    state.byteOffset = chunk.nextByteOffset;
-    state.mtimeMs = chunk.mtimeMs;
-  } else {
-    state.mtimeMs = st.mtimeMs;
-  }
-
-  putStateCache(cacheKey, state);
-  return state;
-}
-
 export function summarizeCodexFile(
   filePath: string,
   codexDir: string,
@@ -1155,7 +1088,7 @@ export function summarizeCodexFile(
     };
   }
 
-  const state = ensureCodexState(filePath, codexDir, st);
+  const state = STATES.update(filePath, codexDir, st, applyCodexLines, false);
   const summary = buildCodexSummary(state, { parentSessionId, subagents });
   SUMMARY_CACHE.set(filePath, {
     mtimeMs: st.mtimeMs,
@@ -1163,6 +1096,36 @@ export function summarizeCodexFile(
     summary,
   });
   return summary;
+}
+
+function openCodexSession(
+  filePath: string,
+  codexDir: string,
+  refreshIndex: boolean,
+): {
+  state: CodexParseState;
+  summary: SessionSummary;
+  subagents: SessionSummary[];
+} | null {
+  const st = safeStat(filePath);
+  if (!st || !st.isFile()) return null;
+
+  const index = getCodexIndex(codexDir, refreshIndex);
+  const parentFile = index.parentFileByChildFile.get(filePath);
+  const parentSessionId = parentFile
+    ? encodeSessionId("codex", parentFile, codexDir)
+    : undefined;
+
+  const state = STATES.update(filePath, codexDir, st, applyCodexLines, true);
+  const id = encodeSessionId("codex", filePath, codexDir);
+  const subagents = !parentSessionId
+    ? summarizeCodexSubagents(filePath, codexDir, id, index)
+    : [];
+  const summary = buildCodexSummary(state, { parentSessionId, subagents });
+  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
+  SUMMARY_CACHE.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, summary });
+
+  return { state, summary, subagents };
 }
 
 export function parseCodexFile(
@@ -1174,29 +1137,9 @@ export function parseCodexFile(
   subagents: SessionSummary[];
   byteOffset: number;
 } | null {
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) return null;
-
-  const index = getCodexIndex(codexDir, true);
-  const parentFile = index.parentFileByChildFile.get(filePath);
-  const parentSessionId = parentFile
-    ? encodeSessionId("codex", parentFile, codexDir)
-    : undefined;
-
-  const state = ensureCodexState(filePath, codexDir, st);
-  const id = encodeSessionId("codex", filePath, codexDir);
-  const subagents = !parentSessionId
-    ? summarizeCodexSubagents(filePath, codexDir, id, index)
-    : [];
-  const summary = buildCodexSummary(state, { parentSessionId, subagents });
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-
-  SUMMARY_CACHE.set(filePath, {
-    mtimeMs: st.mtimeMs,
-    size: st.size,
-    summary,
-  });
-
+  const session = openCodexSession(filePath, codexDir, true);
+  if (!session) return null;
+  const { state, summary, subagents } = session;
   return {
     summary,
     items: state.items.map(cloneTraceItem),
@@ -1215,78 +1158,11 @@ export function readCodexIncremental(
   subagents: SessionSummary[];
   byteOffset: number;
 } | null {
-  const st = safeStat(filePath);
-  if (!st || !st.isFile()) return null;
-
-  const cacheKey = `${codexDir}::${filePath}`;
-  let state = STATE_CACHE.get(cacheKey);
-  let deltaItems: TraceItem[] = [];
-
-  if (state && state.byteOffset === fromByteOffset && st.size >= fromByteOffset) {
-    if (st.size > fromByteOffset) {
-      const chunk = readCompleteLinesFromOffset(filePath, fromByteOffset);
-      deltaItems = applyCodexLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      state.mtimeMs = st.mtimeMs;
-    }
-  } else {
-    state = createEmptyCodexState(filePath, codexDir, st.mtimeMs);
-    if (fromByteOffset > 0 && fromByteOffset <= st.size) {
-      const prefixBuf = Buffer.allocUnsafe(fromByteOffset);
-      const fd = fs.openSync(filePath, "r");
-      let read = 0;
-      try {
-        while (read < fromByteOffset) {
-          const n = fs.readSync(fd, prefixBuf, read, fromByteOffset - read, read);
-          if (n <= 0) break;
-          read += n;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-      const prefixLines = prefixBuf
-        .subarray(0, read)
-        .toString("utf8")
-        .split(/\r?\n/)
-        .filter(Boolean);
-      applyCodexLines(state, prefixLines);
-      state.byteOffset = read;
-
-      const chunk = readCompleteLinesFromOffset(filePath, read);
-      deltaItems = applyCodexLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    } else {
-      const chunk = readCompleteLinesFromOffset(filePath, 0);
-      deltaItems = applyCodexLines(state, chunk.lines);
-      state.byteOffset = chunk.nextByteOffset;
-      state.mtimeMs = chunk.mtimeMs;
-    }
-  }
-
-  putStateCache(cacheKey, state);
-  const index = getCodexIndex(codexDir);
-  const parentFile = index.parentFileByChildFile.get(filePath);
-  const parentSessionId = parentFile
-    ? encodeSessionId("codex", parentFile, codexDir)
-    : undefined;
-  const id = encodeSessionId("codex", filePath, codexDir);
-  const subagents = !parentSessionId
-    ? summarizeCodexSubagents(filePath, codexDir, id, index)
-    : [];
-  const summary = buildCodexSummary(state, { parentSessionId, subagents });
-  normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
-
-  SUMMARY_CACHE.set(filePath, {
-    mtimeMs: st.mtimeMs,
-    size: st.size,
-    summary,
-  });
-
+  const session = openCodexSession(filePath, codexDir, false);
+  if (!session) return null;
+  const { state, summary, subagents } = session;
   return {
-    items: deltaItems.map(cloneTraceItem),
+    items: itemsChangedSince(state, fromByteOffset),
     summary,
     subagents,
     byteOffset: state.byteOffset,
