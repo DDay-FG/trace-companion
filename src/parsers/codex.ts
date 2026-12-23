@@ -484,7 +484,7 @@ function applyCodexLines(state: CodexParseState, lines: Iterable<string>): void 
         return;
       }
     } else if (!opaqueReason && text) {
-      const textKey = `${text.slice(0, 140)}::${timestamp ?? ""}`;
+      const textKey = `${text}::${timestamp ?? ""}`;
       if (state.seenReasoningKeys.has(textKey)) return;
       state.seenReasoningKeys.add(textKey);
     }
@@ -1050,8 +1050,9 @@ function withCodexActivity(
     subagentCount: subagents.length,
   };
   if (summary.agentState) {
-    out.agentState =
-      Date.now() - mtimeMs <= SUBAGENT_WORKING_WINDOW_MS ? "working" : "idle";
+    // A subagent counts as active only while it works, so the two fields always agree.
+    out.isActive = Date.now() - mtimeMs <= SUBAGENT_WORKING_WINDOW_MS;
+    out.agentState = out.isActive ? "working" : "idle";
   }
   if (subagents.length > 0) {
     const active = subagents.filter((s) => s.agentState === "working" || s.isActive);

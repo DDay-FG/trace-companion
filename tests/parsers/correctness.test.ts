@@ -240,8 +240,25 @@ describe("Codex rollouts", () => {
       return [child.agentState, parent.activeSubagentCount, parent.activeSubagentNames];
     };
     expect(await states()).toEqual(["working", 1, ["checker"]]);
+    setSystemTime(new Date(Date.now() + 30 * 1000));
+    expect(await states()).toEqual(["idle", 0, []]);
     setSystemTime(new Date(Date.now() + 10 * 60 * 1000));
     expect(await states()).toEqual(["idle", 0, []]);
+  });
+
+  test("keeps two reasoning blocks that only start the same", async () => {
+    const file = codexFile("00000000-0000-4000-8000-000000000003");
+    const start = "Constructed reasoning. ".repeat(10);
+    const reasoning = (text: string) =>
+      item(1, { type: "reasoning", summary: [{ type: "summary_text", text }] });
+    writeJsonl(file, [
+      meta("00000000-0000-4000-8000-000000000003"),
+      reasoning(`${start}First end.`),
+      reasoning(`${start}Second end.`),
+      reasoning(`${start}Second end.`),
+    ]);
+    const { items } = await openSession(file, "codex");
+    expect(items.map((i) => i.text)).toEqual([`${start}First end.`, `${start}Second end.`]);
   });
 
   test("shows prompts from another thread, which have no call id", async () => {
