@@ -193,3 +193,38 @@ describe("Antigravity transcripts", () => {
     ]);
   });
 });
+
+describe("Codex rollouts", () => {
+  function codexFile(name: string): string {
+    return path.join(roots.codexDir, "2026", "12", "06", `rollout-2026-12-06T12-00-00-${name}.jsonl`);
+  }
+  const at = (second: number) => `2026-12-06T12:00:${String(second).padStart(2, "0")}.000Z`;
+  const item = (second: number, payload: Record<string, unknown>) => ({
+    type: "response_item",
+    timestamp: at(second),
+    payload,
+  });
+  const meta = (id: string, extra: Record<string, unknown> = {}) => ({
+    type: "session_meta",
+    timestamp: at(0),
+    payload: { id, timestamp: at(0), cwd: "/home/alice/projects/demo", ...extra },
+  });
+
+  test("marks a failed script as an error", async () => {
+    const file = codexFile("00000000-0000-4000-8000-000000000001");
+    const call = (second: number, id: string, output: string) => [
+      item(second, { type: "custom_tool_call", call_id: id, name: "exec", input: "run()" }),
+      item(second + 1, { type: "custom_tool_call_output", call_id: id, output }),
+    ];
+    writeJsonl(file, [
+      meta("00000000-0000-4000-8000-000000000001"),
+      ...call(1, "call-ok", "Script completed\nWall time 0.4 seconds\nOutput:\nScript failed: 0"),
+      ...call(3, "call-bad", "Script failed\nWall time 0.4 seconds\nOutput:\nconstructed error"),
+    ]);
+    const { items } = await openSession(file, "codex");
+    expect(items.map((i) => [i.tool?.id, i.tool?.isError])).toEqual([
+      ["call-ok", false],
+      ["call-bad", true],
+    ]);
+  });
+});

@@ -428,6 +428,7 @@ function detectToolOutputError(outputText: string, payload: Record<string, unkno
   if (typeof payload.exit_code === "number" && payload.exit_code !== 0) {
     return true;
   }
+  if (outputText.startsWith("Script failed\n")) return true;
   const head = outputText.slice(0, 300);
   const exitMatch = /Exit code:\s*(\d+)/i.exec(head);
   if (exitMatch && Number(exitMatch[1]) !== 0) return true;
