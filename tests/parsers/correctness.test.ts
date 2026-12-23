@@ -219,6 +219,31 @@ describe("Codex rollouts", () => {
     payload: { id, timestamp: at(0), cwd: "/home/alice/projects/demo", ...extra },
   });
 
+  test("a subagent stops showing as working when its file stops changing", async () => {
+    const parentId = "00000000-0000-4000-8000-000000000010";
+    const childId = "00000000-0000-4000-8000-000000000011";
+    const parentFile = codexFile(parentId);
+    const childFile = codexFile(childId);
+    writeJsonl(parentFile, [meta(parentId)]);
+    writeJsonl(childFile, [
+      meta(childId, {
+        parent_thread_id: parentId,
+        source: {
+          subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: "/root/checker" } },
+        },
+      }),
+    ]);
+    const states = async () => {
+      const all = await listSessions({ roots, provider: "codex", includeSubagents: true });
+      const parent = all.find((s) => s.filePath === parentFile)!;
+      const child = all.find((s) => s.filePath === childFile)!;
+      return [child.agentState, parent.activeSubagentCount, parent.activeSubagentNames];
+    };
+    expect(await states()).toEqual(["working", 1, ["checker"]]);
+    setSystemTime(new Date(Date.now() + 10 * 60 * 1000));
+    expect(await states()).toEqual(["idle", 0, []]);
+  });
+
   test("shows prompts from another thread, which have no call id", async () => {
     const file = codexFile("00000000-0000-4000-8000-000000000002");
     const fromThread = (input: string) =>

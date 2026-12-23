@@ -85,7 +85,7 @@ type CodexParseState = {
 
 const SUMMARY_CACHE = new Map<
   string,
-  { mtimeMs: number; size: number; childSig: string; summary: SessionSummary }
+  { mtimeMs: number; size: number; summary: SessionSummary }
 >();
 const HEADER_META_CACHE = new Map<
   string,
@@ -1058,17 +1058,7 @@ function buildCodexSummary(
   const title = cleanTitle(rawTitle, fallbackTitle);
 
   const subagents = opts?.subagents ?? [];
-  const activeSubs = subagents.filter(
-    (s) => s.agentState === "working" || s.isActive,
-  );
-  const isActive = isActiveFromMtime(state.mtimeMs);
-  const agentState: SessionSummary["agentState"] = state.isSubagent
-    ? Date.now() - state.mtimeMs <= SUBAGENT_WORKING_WINDOW_MS
-      ? "working"
-      : "idle"
-    : undefined;
-
-  return buildSummaryFromItems({
+  const summary = buildSummaryFromItems({
     id,
     provider: "codex",
     title,
@@ -1078,19 +1068,37 @@ function buildCodexSummary(
     model: state.model,
     updatedAt: new Date(state.mtimeMs).toISOString(),
     startedAt: state.startedAt,
-    isActive,
+    isActive: false,
     items: state.items,
-    subagentCount: subagents.length,
     parentSessionId: opts?.parentSessionId,
     agentName: state.agentName,
-    agentState,
-    ...(subagents.length > 0
-      ? {
-          activeSubagentCount: activeSubs.length,
-          activeSubagentNames: activeSubs.map((s) => s.agentName || s.title),
-        }
-      : {}),
+    agentState: state.isSubagent ? "idle" : undefined,
   });
+  return withCodexActivity(summary, state.mtimeMs, subagents);
+}
+
+// These fields change with the clock and with the subagent files, so a cached
+// summary needs them again on each read.
+function withCodexActivity(
+  summary: SessionSummary,
+  mtimeMs: number,
+  subagents: SessionSummary[],
+): SessionSummary {
+  const out: SessionSummary = {
+    ...summary,
+    isActive: isActiveFromMtime(mtimeMs),
+    subagentCount: subagents.length,
+  };
+  if (summary.agentState) {
+    out.agentState =
+      Date.now() - mtimeMs <= SUBAGENT_WORKING_WINDOW_MS ? "working" : "idle";
+  }
+  if (subagents.length > 0) {
+    const active = subagents.filter((s) => s.agentState === "working" || s.isActive);
+    out.activeSubagentCount = active.length;
+    out.activeSubagentNames = active.map((s) => s.agentName || s.title);
+  }
+  return out;
 }
 
 function ensureCodexState(
@@ -1134,39 +1142,24 @@ export function summarizeCodexFile(
     parentSessionIdOverride ??
     (parentFile ? encodeSessionId("codex", parentFile, codexDir) : undefined);
 
-  const childFiles = index.childFilesByParentFile.get(filePath) ?? [];
-  const childSig = childFiles
-    .map((cf) => {
-      const cst = safeStat(cf);
-      return cst ? `${cf}:${cst.mtimeMs}:${cst.size}` : cf;
-    })
-    .join("|");
+  const id = encodeSessionId("codex", filePath, codexDir);
+  const subagents = !parentSessionId
+    ? summarizeCodexSubagents(filePath, codexDir, id, index)
+    : [];
 
   const cached = SUMMARY_CACHE.get(filePath);
-  if (
-    cached &&
-    cached.mtimeMs === st.mtimeMs &&
-    cached.size === st.size &&
-    cached.childSig === childSig
-  ) {
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
     return {
-      ...cached.summary,
-      isActive: isActiveFromMtime(st.mtimeMs),
+      ...withCodexActivity(cached.summary, st.mtimeMs, subagents),
       ...(parentSessionId ? { parentSessionId } : {}),
     };
   }
 
   const state = ensureCodexState(filePath, codexDir, st);
-  const id = encodeSessionId("codex", filePath, codexDir);
-  const subagents =
-    !parentSessionId && childFiles.length > 0
-      ? summarizeCodexSubagents(filePath, codexDir, id, index)
-      : [];
   const summary = buildCodexSummary(state, { parentSessionId, subagents });
   SUMMARY_CACHE.set(filePath, {
     mtimeMs: st.mtimeMs,
     size: st.size,
-    childSig,
     summary,
   });
   return summary;
@@ -1198,17 +1191,9 @@ export function parseCodexFile(
   const summary = buildCodexSummary(state, { parentSessionId, subagents });
   normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
 
-  const childFiles = index.childFilesByParentFile.get(filePath) ?? [];
-  const childSig = childFiles
-    .map((cf) => {
-      const cst = safeStat(cf);
-      return cst ? `${cf}:${cst.mtimeMs}:${cst.size}` : cf;
-    })
-    .join("|");
   SUMMARY_CACHE.set(filePath, {
     mtimeMs: st.mtimeMs,
     size: st.size,
-    childSig,
     summary,
   });
 
@@ -1294,17 +1279,9 @@ export function readCodexIncremental(
   const summary = buildCodexSummary(state, { parentSessionId, subagents });
   normalizeItemTimestamps(state.items, state.startedAt, summary.updatedAt);
 
-  const childFiles = index.childFilesByParentFile.get(filePath) ?? [];
-  const childSig = childFiles
-    .map((cf) => {
-      const cst = safeStat(cf);
-      return cst ? `${cf}:${cst.mtimeMs}:${cst.size}` : cf;
-    })
-    .join("|");
   SUMMARY_CACHE.set(filePath, {
     mtimeMs: st.mtimeMs,
     size: st.size,
-    childSig,
     summary,
   });
 
